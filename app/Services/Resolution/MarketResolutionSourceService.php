@@ -232,12 +232,6 @@ class MarketResolutionSourceService
 
         $path = $parts['path'] ?? '/';
 
-        if ($path === '' || $path === '/') {
-            throw new RuntimeException(
-                'Generic website homepages are not allowed.'
-            );
-        }
-
         if ($this->isSearchResultPage($host, $path)) {
             throw new RuntimeException(
                 'Search engine result pages are not allowed.'
