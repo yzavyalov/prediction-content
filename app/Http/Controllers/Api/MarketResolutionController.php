@@ -11,6 +11,8 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Throwable;
+use App\Jobs\SendMarketResolutionResult;
+use App\Services\Resolution\MarketResolutionCallbackService;
 
 class MarketResolutionController extends Controller
 {
@@ -215,6 +217,28 @@ class MarketResolutionController extends Controller
          */
 
         if ($result['type'] === 'existing') {
+            try {
+                if (
+                    $run->isFinished()
+                    && app(MarketResolutionCallbackService::class)
+                        ->prepareRedelivery($run)
+                ) {
+                    SendMarketResolutionResult::dispatch($run->id);
+                }
+            } catch (Throwable $e) {
+                Log::error(
+                    'Failed to prepare or dispatch callback redelivery',
+                    [
+                        'market_resolution_run_id' => $run->id,
+                        'request_id' => $run->request_id,
+                        'remote_market_id' => $run->remote_market_id,
+                        'message' => $e->getMessage(),
+                    ]
+                );
+            }
+
+            $run->refresh();
+
             return $this->resolutionResponse(
                 $run,
                 false

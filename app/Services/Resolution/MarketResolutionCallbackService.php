@@ -10,6 +10,80 @@ use Throwable;
 
 class MarketResolutionCallbackService
 {
+
+    public function prepareRedelivery(
+        MarketResolutionRun $run
+    ): bool {
+        $now = now();
+        $retryBefore = $now->copy()->subHour();
+
+        $maxAttempts = max(
+            1,
+            (int) config(
+                'services.wrangle.resolution_callback_max_attempts',
+                10
+            )
+        );
+
+        $updated = MarketResolutionRun::query()
+            ->whereKey($run->id)
+            ->whereIn(
+                'status',
+                MarketResolutionRun::terminalStatuses()
+            )
+            ->where(function ($query) use (
+                $retryBefore,
+                $maxAttempts
+            ) {
+                $query
+                    ->where(function ($query) use ($retryBefore) {
+                        $query
+                            ->where(
+                                'callback_status',
+                                MarketResolutionRun::CALLBACK_DELIVERED
+                            )
+                            ->where(
+                                'callback_sent_at',
+                                '<=',
+                                $retryBefore
+                            );
+                    })
+                    ->orWhere(function ($query) use (
+                        $retryBefore,
+                        $maxAttempts
+                    ) {
+                        $query
+                            ->where(
+                                'callback_status',
+                                MarketResolutionRun::CALLBACK_FAILED
+                            )
+                            ->where(
+                                'callback_attempts',
+                                '>=',
+                                $maxAttempts
+                            )
+                            ->where(
+                                'callback_last_attempted_at',
+                                '<=',
+                                $retryBefore
+                            );
+                    });
+            })
+            ->update([
+                'callback_status' =>
+                    MarketResolutionRun::CALLBACK_PENDING,
+
+                'callback_attempts' => 0,
+                'callback_http_status' => null,
+                'callback_error_message' => null,
+                'callback_last_attempted_at' => null,
+                'callback_next_attempt_at' => $now,
+                'callback_sent_at' => null,
+            ]);
+
+        return $updated === 1;
+    }
+
     public function send(
         MarketResolutionRun $run
     ): void {
