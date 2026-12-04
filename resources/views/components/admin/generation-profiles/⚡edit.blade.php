@@ -1,10 +1,6 @@
 <?php
 
-use App\Models\Category;
-use App\Models\Country;
-use App\Models\CountryGroup;
 use App\Models\GenerationProfile;
-use App\Models\Language;
 use App\Models\Source;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
@@ -15,11 +11,6 @@ new class extends Component
     public GenerationProfile $profile;
 
     public string $name = '';
-
-    public array $category_ids = [];
-    public array $country_ids = [];
-    public array $country_group_ids = [];
-    public array $language_ids = [];
 
     public string $source_mode = 'all';
     public array $source_ids = [];
@@ -39,39 +30,9 @@ new class extends Component
 
     public function mount(GenerationProfile $profile): void
     {
-        $this->profile = $profile->load([
-            'categories',
-            'countries',
-            'countryGroups',
-            'languages',
-            'sources',
-        ]);
+        $this->profile = $profile->load('sources');
 
         $this->name = $this->profile->name;
-
-        $this->category_ids = $this->profile
-            ->categories
-            ->pluck('id')
-            ->map(fn ($id) => (string) $id)
-            ->all();
-
-        $this->country_ids = $this->profile
-            ->countries
-            ->pluck('id')
-            ->map(fn ($id) => (string) $id)
-            ->all();
-
-        $this->country_group_ids = $this->profile
-            ->countryGroups
-            ->pluck('id')
-            ->map(fn ($id) => (string) $id)
-            ->all();
-
-        $this->language_ids = $this->profile
-            ->languages
-            ->pluck('id')
-            ->map(fn ($id) => (string) $id)
-            ->all();
 
         $this->source_ids = $this->profile
             ->sources
@@ -81,7 +42,7 @@ new class extends Component
 
         /*
          * Empty generation_profile_sources means:
-         * use all matching active sources.
+         * use all active sources.
          */
         $this->source_mode = empty($this->source_ids)
             ? 'all'
@@ -117,7 +78,6 @@ new class extends Component
     | Source search
     |--------------------------------------------------------------------------
     |
-    | We intentionally do not load the complete sources table.
     | Search starts after 2 characters and returns at most 20 records.
     |
     */
@@ -195,50 +155,6 @@ new class extends Component
                 'max:150',
             ],
 
-            'category_ids' => [
-                'required',
-                'array',
-                'min:1',
-            ],
-
-            'category_ids.*' => [
-                'integer',
-                Rule::exists('categories', 'id')
-                    ->where('is_active', true),
-            ],
-
-            'country_ids' => [
-                'array',
-            ],
-
-            'country_ids.*' => [
-                'integer',
-                Rule::exists('countries', 'id')
-                    ->where('is_active', true),
-            ],
-
-            'country_group_ids' => [
-                'array',
-            ],
-
-            'country_group_ids.*' => [
-                'integer',
-                Rule::exists('country_groups', 'id')
-                    ->where('is_active', true),
-            ],
-
-            'language_ids' => [
-                'required',
-                'array',
-                'min:1',
-            ],
-
-            'language_ids.*' => [
-                'integer',
-                Rule::exists('languages', 'id')
-                    ->where('is_active', true),
-            ],
-
             'source_mode' => [
                 'required',
                 Rule::in([
@@ -296,29 +212,12 @@ new class extends Component
             ],
         ]);
 
-        /*
-         * Geography can be represented by countries,
-         * country groups, or both.
-         *
-         * At least one GEO must be selected.
-         */
-        if (
-            empty($validated['country_ids'])
-            && empty($validated['country_group_ids'])
-        ) {
-            $this->addError(
-                'geography',
-                'Select at least one country or country group.'
-            );
-
-            return;
-        }
-
         DB::transaction(function () use ($validated) {
 
             /*
              * Main generation profile
              */
+
             $this->profile->update([
                 'name' => trim($validated['name']),
 
@@ -338,47 +237,12 @@ new class extends Component
             ]);
 
             /*
-             * Categories
-             */
-            $this->profile
-                ->categories()
-                ->sync(
-                    $validated['category_ids']
-                );
-
-            /*
-             * Countries
-             */
-            $this->profile
-                ->countries()
-                ->sync(
-                    $validated['country_ids']
-                );
-
-            /*
-             * Country groups
-             */
-            $this->profile
-                ->countryGroups()
-                ->sync(
-                    $validated['country_group_ids']
-                );
-
-            /*
-             * Languages
-             */
-            $this->profile
-                ->languages()
-                ->sync(
-                    $validated['language_ids']
-                );
-
-            /*
              * Sources
              *
              * Empty pivot means:
-             * All matching active sources.
+             * All active sources.
              */
+
             if ($validated['source_mode'] === 'selected') {
                 $this->profile
                     ->sources()
@@ -402,38 +266,6 @@ new class extends Component
             navigate: true
         );
     }
-
-    /*
-    |--------------------------------------------------------------------------
-    | Data used by the form
-    |--------------------------------------------------------------------------
-    */
-
-    public function with(): array
-    {
-        return [
-            'categories' => Category::query()
-                ->where('is_active', true)
-                ->orderBy('sort_order')
-                ->orderBy('name')
-                ->get(),
-
-            'countries' => Country::query()
-                ->where('is_active', true)
-                ->orderBy('name')
-                ->get(),
-
-            'countryGroups' => CountryGroup::query()
-                ->where('is_active', true)
-                ->orderBy('name')
-                ->get(),
-
-            'languages' => Language::query()
-                ->where('is_active', true)
-                ->orderBy('name')
-                ->get(),
-        ];
-    }
 };
 ?>
 
@@ -443,7 +275,7 @@ new class extends Component
             href="{{ route('admin.generation-profiles.index') }}"
             class="text-sm text-gray-500 hover:text-gray-900"
         >
-            ← Back to Generation Profiles
+            &larr; Back to Generation Profiles
         </a>
 
         <h1 class="mt-3 text-3xl font-bold">
@@ -451,7 +283,9 @@ new class extends Component
         </h1>
 
         <p class="mt-2 text-gray-500">
-            Update the content discovery and generation configuration.
+            Update sources and generation settings.
+            Categories, geography and languages are automatically
+            inherited from sources when generation starts.
         </p>
     </div>
 

@@ -11,7 +11,6 @@ new class extends Component
     {
         $this->event = $event->load([
             'category',
-            'country',
             'sourceArticles',
             'markets',
         ]);
@@ -26,7 +25,7 @@ new class extends Component
                 href="{{ route('admin.events.index') }}"
                 class="text-sm text-gray-500 hover:text-gray-900"
             >
-                ← Back to Events
+                &larr; Back to Events
             </a>
 
             <h1 class="mt-3 text-3xl font-bold">
@@ -133,7 +132,7 @@ new class extends Component
 
                                 <div class="mt-2 text-xs text-gray-500">
                                     Market #{{ $market->id }}
-                                    · {{ ucfirst($market->status) }}
+                                    &middot; {{ ucfirst($market->status) }}
                                 </div>
                             </div>
 
@@ -164,13 +163,6 @@ new class extends Component
                         <dt class="text-gray-500">Status</dt>
                         <dd class="mt-1 font-medium">
                             {{ ucfirst($event->status) }}
-                        </dd>
-                    </div>
-
-                    <div>
-                        <dt class="text-gray-500">Country</dt>
-                        <dd class="mt-1 font-medium">
-                            {{ $event->country?->name ?? '—' }}
                         </dd>
                     </div>
 

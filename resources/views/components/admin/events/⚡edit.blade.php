@@ -1,7 +1,6 @@
 <?php
 
 use App\Models\Category;
-use App\Models\Country;
 use App\Models\Event;
 use Livewire\Component;
 use Illuminate\Validation\Rule;
@@ -17,7 +16,6 @@ new class extends Component
     public string $event_at = '';
 
     public ?int $category_id = null;
-    public ?int $country_id = null;
 
     public function mount(Event $event): void
     {
@@ -29,7 +27,6 @@ new class extends Component
         $this->source_locale = $event->source_locale ?? '';
 
         $this->category_id = $event->category_id;
-        $this->country_id = $event->country_id;
 
         $this->event_at = $event->event_at
             ? $event->event_at->format('Y-m-d\TH:i')
@@ -68,11 +65,6 @@ new class extends Component
                 'integer',
                 Rule::exists('categories', 'id'),
             ],
-            'country_id' => [
-                'nullable',
-                'integer',
-                Rule::exists('countries', 'id'),
-            ],
             'event_at' => ['required', 'date', 'after:now'],
         ]);
 
@@ -82,7 +74,6 @@ new class extends Component
             'status' => $validated['status'],
             'source_locale' => strtolower(trim($validated['source_locale'])),
             'category_id' => $validated['category_id'],
-            'country_id' => $validated['country_id'],
             'event_at' => $validated['event_at'] ?: null,
         ]);
 
@@ -99,10 +90,6 @@ new class extends Component
             'categories' => Category::query()
                 ->orderBy('name')
                 ->get(),
-
-            'countries' => Country::query()
-                ->orderBy('name')
-                ->get(),
         ];
     }
 };
@@ -114,7 +101,7 @@ new class extends Component
             href="{{ route('admin.events.show', $event) }}"
             class="text-sm text-gray-500 hover:text-gray-900"
         >
-            ← Back to Event
+            &larr; Back to Event
         </a>
 
         <h1 class="mt-3 text-3xl font-bold">
@@ -180,7 +167,7 @@ new class extends Component
                     Classification
                 </h2>
 
-                <div class="mt-4 grid grid-cols-1 gap-5 md:grid-cols-2">
+                <div class="mt-4 grid grid-cols-1 gap-5 md:grid-cols-3">
                     <div>
                         <label class="mb-2 block text-sm font-medium">
                             Category
@@ -195,25 +182,6 @@ new class extends Component
                             @foreach ($categories as $category)
                                 <option value="{{ $category->id }}">
                                     {{ $category->name }}
-                                </option>
-                            @endforeach
-                        </select>
-                    </div>
-
-                    <div>
-                        <label class="mb-2 block text-sm font-medium">
-                            Country / GEO
-                        </label>
-
-                        <select
-                            wire:model="country_id"
-                            class="w-full rounded-lg border border-gray-300 px-3 py-2.5"
-                        >
-                            <option value="">Select country</option>
-
-                            @foreach ($countries as $country)
-                                <option value="{{ $country->id }}">
-                                    {{ $country->name }}
                                 </option>
                             @endforeach
                         </select>
@@ -269,7 +237,7 @@ new class extends Component
                     >
 
                     <p class="mt-2 text-xs text-gray-500">
-                        Leave empty if the event date is unknown.
+                        Select a future event date and time.
                     </p>
                 </div>
             </div>

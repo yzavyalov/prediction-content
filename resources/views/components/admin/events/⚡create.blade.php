@@ -1,7 +1,6 @@
 <?php
 
 use App\Models\Category;
-use App\Models\Country;
 use App\Models\Event;
 use Livewire\Component;
 use Illuminate\Validation\Rule;
@@ -15,7 +14,6 @@ new class extends Component
     public string $event_at = '';
 
     public ?int $category_id = null;
-    public ?int $country_id = null;
 
     public function save()
     {
@@ -28,7 +26,6 @@ new class extends Component
             ],
             'source_locale' => ['required', 'string', 'max:10'],
             'category_id' => ['nullable', 'integer', Rule::exists('categories', 'id')],
-            'country_id' => ['nullable', 'integer', Rule::exists('countries', 'id')],
             'event_at' => ['required', 'date', 'after:now'],
         ]);
 
@@ -38,7 +35,6 @@ new class extends Component
             'status' => $validated['status'],
             'source_locale' => strtolower(trim($validated['source_locale'])),
             'category_id' => $validated['category_id'],
-            'country_id' => $validated['country_id'],
             'event_at' => $validated['event_at'] ?: null,
         ]);
 
@@ -53,7 +49,6 @@ new class extends Component
     {
         return [
             'categories' => Category::query()->orderBy('name')->get(),
-            'countries' => Country::query()->orderBy('name')->get(),
         ];
     }
 };
@@ -65,7 +60,7 @@ new class extends Component
             href="{{ route('admin.events.index') }}"
             class="text-sm text-gray-500 hover:text-gray-900"
         >
-            ← Back to Events
+            &larr; Back to Events
         </a>
 
         <h1 class="mt-3 text-3xl font-bold">
@@ -94,7 +89,9 @@ new class extends Component
             @endif
 
             <div>
-                <h2 class="text-lg font-semibold">Basic Information</h2>
+                <h2 class="text-lg font-semibold">
+                    Basic Information
+                </h2>
 
                 <div class="mt-4 space-y-5">
                     <div>
@@ -123,9 +120,11 @@ new class extends Component
             </div>
 
             <div>
-                <h2 class="text-lg font-semibold">Classification</h2>
+                <h2 class="text-lg font-semibold">
+                    Classification
+                </h2>
 
-                <div class="mt-4 grid grid-cols-1 gap-5 md:grid-cols-2">
+                <div class="mt-4 grid grid-cols-1 gap-5 md:grid-cols-3">
                     <div>
                         <label class="mb-2 block text-sm font-medium">
                             Category
@@ -135,26 +134,10 @@ new class extends Component
                             class="w-full rounded-lg border border-gray-300 px-3 py-2.5"
                         >
                             <option value="">Select category</option>
+
                             @foreach ($categories as $category)
                                 <option value="{{ $category->id }}">
                                     {{ $category->name }}
-                                </option>
-                            @endforeach
-                        </select>
-                    </div>
-
-                    <div>
-                        <label class="mb-2 block text-sm font-medium">
-                            Country / GEO
-                        </label>
-                        <select
-                            wire:model="country_id"
-                            class="w-full rounded-lg border border-gray-300 px-3 py-2.5"
-                        >
-                            <option value="">Select country</option>
-                            @foreach ($countries as $country)
-                                <option value="{{ $country->id }}">
-                                    {{ $country->name }}
                                 </option>
                             @endforeach
                         </select>
@@ -193,7 +176,9 @@ new class extends Component
             </div>
 
             <div>
-                <h2 class="text-lg font-semibold">Schedule</h2>
+                <h2 class="text-lg font-semibold">
+                    Schedule
+                </h2>
 
                 <div class="mt-4">
                     <label class="mb-2 block text-sm font-medium">
@@ -202,10 +187,11 @@ new class extends Component
                     <input
                         type="datetime-local"
                         wire:model="event_at"
+                        required
                         class="w-full rounded-lg border border-gray-300 px-3 py-2.5 md:w-96"
                     >
                     <p class="mt-2 text-xs text-gray-500">
-                        Leave empty if the event date is unknown.
+                        Select a future event date and time.
                     </p>
                 </div>
             </div>
@@ -227,6 +213,7 @@ new class extends Component
                     <span wire:loading.remove wire:target="save">
                         Create Event
                     </span>
+
                     <span wire:loading wire:target="save">
                         Creating...
                     </span>

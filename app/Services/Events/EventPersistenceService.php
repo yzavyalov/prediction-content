@@ -55,10 +55,6 @@ class EventPersistenceService
             true
         );
 
-        $countryId = $run->geo_type === 'country'
-            ? (int) $run->geo_id
-            : null;
-
         $locale = (string) $run->source->language->code;
 
         /*
@@ -86,7 +82,6 @@ class EventPersistenceService
 
             $key = $this->deduplicationKey->make(
                 (int) $run->category_id,
-                $countryId,
                 $title,
                 $eventAt,
                 $eventDate
@@ -122,7 +117,6 @@ class EventPersistenceService
         $deduplicationResult = $this->deduplication->checkMany(
             events: array_values($preparedEvents),
             categoryId: (int) $run->category_id,
-            countryId: $countryId,
             discoveryRunId: (int) $run->id
         );
 
@@ -260,7 +254,6 @@ class EventPersistenceService
             $run,
             $preparedEvents,
             $groups,
-            $countryId,
             $locale
         ) {
             $createdCount = 0;
@@ -280,7 +273,6 @@ class EventPersistenceService
 
                     $event = Event::query()
                         ->where('category_id', $run->category_id)
-                        ->where('country_id', $countryId)
                         ->findOrFail($eventId);
 
                     $existingCount += $group['occurrences'];
@@ -297,7 +289,6 @@ class EventPersistenceService
                         ],
                         [
                             'category_id' => $run->category_id,
-                            'country_id' => $countryId,
                             'title' => $data['title'],
                             'description' => $data['description'],
                             'status' => 'draft',
@@ -505,7 +496,6 @@ class EventPersistenceService
 
             $this->deduplicationKey->make(
                 0,
-                null,
                 $data['title'],
                 $data['event_at'],
                 $data['event_date']

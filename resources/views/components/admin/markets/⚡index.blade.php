@@ -178,7 +178,7 @@ new class extends Component
                     'market_id' => $market->id,
                     'provider' => 'gemini',
                     'model' => config('services.gemini.models.image', 'gemini-2.5-flash-image'),
-                    'prompt' => 'РЎРѕР·РґР°Р№ СЂРµРєР»Р°РјРЅРѕРµ РёР·РѕР±СЂР°Р¶РµРЅРёРµ СЃ СѓРІРµР»РёС‡РµРЅРЅС‹РјРё Р»РѕРіРѕС‚РёРїР°РјРё РЅР° С‚РµРјСѓ: ' . $title,
+                    'prompt' => 'Р РЋР С•Р В·Р Т‘Р В°Р в„– РЎР‚Р ВµР С”Р В»Р В°Р СР Р…Р С•Р Вµ Р С‘Р В·Р С•Р В±РЎР‚Р В°Р В¶Р ВµР Р…Р С‘Р Вµ РЎРѓ РЎС“Р Р†Р ВµР В»Р С‘РЎвЂЎР ВµР Р…Р Р…РЎвЂ№Р СР С‘ Р В»Р С•Р С–Р С•РЎвЂљР С‘Р С—Р В°Р СР С‘ Р Р…Р В° РЎвЂљР ВµР СРЎС“: ' . $title,
                     'disk' => 'public',
                     'status' => 'pending',
                     'attempts' => 0,
@@ -337,11 +337,8 @@ new class extends Component
                 $query->where('status', $this->status);
             })
             ->when($this->countryId !== '', function ($query) {
-                $query->whereHas('event', function ($eventQuery) {
-                    $eventQuery->where(
-                        'country_id',
-                        $this->countryId
-                    );
+                $query->whereHas('countries', function (Builder $countryQuery) {
+                    $countryQuery->where('countries.id', $this->countryId);
                 });
             });
     }
@@ -391,7 +388,7 @@ new class extends Component
     public function with(): array
     {
         $page = $this->marketsQuery()
-            ->with(['event.country', 'translations', 'marketExport'])
+            ->with(['countries', 'translations', 'marketExport'])
             ->withCount('outcomes')
             ->orderByDesc('created_at')
             ->orderByDesc('id')
@@ -771,7 +768,13 @@ new class extends Component
 
                     <td class="whitespace-nowrap px-6 py-4 text-sm text-gray-700">
 
-                        {{ $market->event?->country?->name ?? '-' }}
+                        <div class="flex flex-col gap-1">
+                            @forelse ($market->countries->sortBy('name') as $country)
+                                <span>{{ $country->name }}</span>
+                            @empty
+                                <span class="text-gray-400">-</span>
+                            @endforelse
+                        </div>
 
                     </td>
 

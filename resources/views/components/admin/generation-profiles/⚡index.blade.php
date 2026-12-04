@@ -3,6 +3,8 @@
 use App\Models\GenerationProfile;
 use App\Models\GenerationRun;
 use App\Services\Generation\GenerationRunService;
+use App\Services\Generation\GenerationSourceSelector;
+use Illuminate\Pagination\LengthAwarePaginator;
 use Livewire\Component;
 use Livewire\WithPagination;
 
@@ -11,6 +13,25 @@ new class extends Component
     use WithPagination;
 
     public ?string $errorMessage = null;
+    public string $search = '';
+    public string $categoryFilter = '';
+    public string $countryFilter = '';
+    public string $languageFilter = '';
+    public string $sortBy = 'name';
+    public string $sortDirection = 'asc';
+
+    public function updated(string $property): void
+    {
+        if (in_array($property, ['search', 'categoryFilter', 'countryFilter', 'languageFilter', 'sortBy', 'sortDirection'], true)) {
+            $this->resetPage('profilesPage');
+        }
+    }
+
+    public function resetFilters(): void
+    {
+        $this->reset('search', 'categoryFilter', 'countryFilter', 'languageFilter', 'sortBy', 'sortDirection');
+        $this->resetPage('profilesPage');
+    }
 
     public function startGeneration(
         int $profileId,
@@ -65,17 +86,96 @@ new class extends Component
 
     public function with(): array
     {
+        $allProfiles = GenerationProfile::query()
+            ->with('sources')
+            ->orderBy('name')
+            ->orderBy('id')
+            ->get();
+
+        $selector = app(GenerationSourceSelector::class);
+        $sourceSettings = [];
+        $sourceCache = [];
+        $categoryOptions = [];
+        $countryOptions = [];
+        $languageOptions = [];
+
+        foreach ($allProfiles as $profile) {
+            $key = $profile->sources->pluck('id')->sort()->implode(',');
+            $sources = $sourceCache[$key] ??= $selector->select($profile);
+
+            $categories = $sources->flatMap(fn ($source) => $source->categories)
+                ->pluck('name', 'id')->all();
+            $countries = $sources->flatMap(fn ($source) => $source->countries->concat(
+                $source->countryGroups->flatMap(fn ($group) => $group->countries)
+            ))->unique('id');
+            $countryNames = $countries->pluck('name', 'id')->all();
+            $languages = $sources->pluck('language')->filter()->pluck('name', 'id')->all();
+
+            $categoryOptions += $categories;
+            $countryOptions += $countryNames;
+            $languageOptions += $languages;
+
+            $sourceSettings[$profile->id] = [
+                'categories' => collect($categories)->unique()->sort(SORT_NATURAL | SORT_FLAG_CASE)->implode(', '),
+                'geo' => $countries->pluck('iso2')->unique()->sort()->implode(', '),
+                'languages' => collect($languages)->unique()->sort(SORT_NATURAL | SORT_FLAG_CASE)->implode(', '),
+                'category_ids' => array_map('strval', array_keys($categories)),
+                'country_ids' => array_map('strval', array_keys($countryNames)),
+                'language_ids' => array_map('strval', array_keys($languages)),
+                'country_names' => implode(', ', $countryNames),
+                'source_names' => $sources->pluck('name')->implode(', '),
+                'source_domains' => $sources->pluck('domain')->implode(', '),
+                'count' => $sources->count(),
+            ];
+        }
+
+        asort($categoryOptions, SORT_NATURAL | SORT_FLAG_CASE);
+        asort($countryOptions, SORT_NATURAL | SORT_FLAG_CASE);
+        asort($languageOptions, SORT_NATURAL | SORT_FLAG_CASE);
+
+        $search = mb_strtolower(trim($this->search));
+        $filtered = $allProfiles->filter(function ($profile) use ($sourceSettings, $search) {
+            $settings = $sourceSettings[$profile->id];
+            if ($this->categoryFilter !== '' && !in_array($this->categoryFilter, $settings['category_ids'], true)) {
+                return false;
+            }
+            if ($this->countryFilter !== '' && !in_array($this->countryFilter, $settings['country_ids'], true)) {
+                return false;
+            }
+            if ($this->languageFilter !== '' && !in_array($this->languageFilter, $settings['language_ids'], true)) {
+                return false;
+            }
+            $haystack = implode(' ', [
+                $profile->id, $profile->name, $settings['categories'], $settings['geo'],
+                $settings['country_names'], $settings['languages'], $settings['source_names'],
+                $settings['source_domains'], $profile->sources->pluck('name')->implode(', '),
+            ]);
+            return $search === '' || str_contains(mb_strtolower($haystack), $search);
+        });
+
+        $sortBy = in_array($this->sortBy, ['name', 'categories', 'geo', 'languages'], true)
+            ? $this->sortBy : 'name';
+        $descending = $this->sortDirection === 'desc';
+        $filtered = $filtered->sortBy(
+            fn ($profile) => $sortBy === 'name' ? $profile->name : $sourceSettings[$profile->id][$sortBy],
+            SORT_NATURAL | SORT_FLAG_CASE,
+            $descending
+        )->values();
+
+        $perPage = 15;
+        $page = min(max(1, $this->getPage('profilesPage')), max(1, (int) ceil($filtered->count() / $perPage)));
+        $profiles = new LengthAwarePaginator(
+            $filtered->forPage($page, $perPage)->values(),
+            $filtered->count(), $perPage, $page,
+            ['path' => request()->url(), 'pageName' => 'profilesPage']
+        );
+
         return [
-            'profiles' => GenerationProfile::query()
-                ->with([
-                    'categories',
-                    'countries',
-                    'countryGroups',
-                    'languages',
-                    'sources',
-                ])
-                ->orderBy('name')
-                ->paginate(15, ['*'], 'profilesPage'),
+            'profiles' => $profiles,
+            'sourceSettings' => $sourceSettings,
+            'categoryOptions' => $categoryOptions,
+            'countryOptions' => $countryOptions,
+            'languageOptions' => $languageOptions,
 
             'generationRuns' => GenerationRun::query()
                 ->with('generationProfile')
@@ -179,6 +279,53 @@ new class extends Component
 
         </div>
 
+        <div class="border-b border-gray-200 px-6 py-4 space-y-3">
+            <input type="search" wire:model.live.debounce.350ms="search"
+                   placeholder="Search profiles by name, ID, source, category, country or language..."
+                   class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm" />
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-6">
+                <label class="text-xs font-medium text-gray-600">Categories
+                    <select wire:model.live="categoryFilter" class="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm">
+                        <option value="">All categories</option>
+                        @foreach ($categoryOptions as $id => $name)
+                            <option value="{{ $id }}">{{ $name }}</option>
+                        @endforeach
+                    </select>
+                </label>
+                <label class="text-xs font-medium text-gray-600">Countries
+                    <select wire:model.live="countryFilter" class="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm">
+                        <option value="">All countries</option>
+                        @foreach ($countryOptions as $id => $name)
+                            <option value="{{ $id }}">{{ $name }}</option>
+                        @endforeach
+                    </select>
+                </label>
+                <label class="text-xs font-medium text-gray-600">Languages
+                    <select wire:model.live="languageFilter" class="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm">
+                        <option value="">All languages</option>
+                        @foreach ($languageOptions as $id => $name)
+                            <option value="{{ $id }}">{{ $name }}</option>
+                        @endforeach
+                    </select>
+                </label>
+                <label class="text-xs font-medium text-gray-600">Sort by
+                    <select wire:model.live="sortBy" class="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm">
+                        <option value="name">Profile name</option>
+                        <option value="categories">Category</option>
+                        <option value="geo">Country (ISO code)</option>
+                        <option value="languages">Language</option>
+                    </select>
+                </label>
+                <label class="text-xs font-medium text-gray-600">Direction
+                    <select wire:model.live="sortDirection" class="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm">
+                        <option value="asc">A-Z</option>
+                        <option value="desc">Z-A</option>
+                    </select>
+                </label>
+                <button type="button" wire:click="resetFilters" class="self-end rounded-lg border border-gray-300 px-3 py-2 text-sm hover:bg-gray-100">Reset filters</button>
+            </div>
+        </div>
+
         <div class="overflow-x-auto">
 
             <table class="w-full text-left text-sm">
@@ -223,24 +370,17 @@ new class extends Component
 
                         {{-- Categories --}}
                         <td class="px-5 py-4 text-gray-700">
-                            {{ $profile->categories->pluck('name')->join(', ') ?: '—' }}
+                            {{ $sourceSettings[$profile->id]['categories'] ?: 'вЂ”' }}
                         </td>
 
                         {{-- GEO --}}
                         <td class="px-5 py-4 text-gray-700">
-                            {{
-                                $profile->countries
-                                    ->pluck('iso2')
-                                    ->merge(
-                                        $profile->countryGroups->pluck('name')
-                                    )
-                                    ->join(', ') ?: '—'
-                            }}
+                            {{ $sourceSettings[$profile->id]['geo'] ?: 'вЂ”' }}
                         </td>
 
                         {{-- Languages --}}
                         <td class="px-5 py-4 text-gray-700">
-                            {{ $profile->languages->pluck('name')->join(', ') ?: '—' }}
+                            {{ $sourceSettings[$profile->id]['languages'] ?: 'вЂ”' }}
                         </td>
 
                         {{-- Sources --}}
@@ -248,11 +388,15 @@ new class extends Component
 
                             @if ($profile->sources->isEmpty())
                                 <span class="text-gray-500">
-                                    All matching
+                                    All active sources
                                 </span>
                             @else
                                 {{ $profile->sources->pluck('name')->join(', ') }}
                             @endif
+
+                            <div class="mt-1 text-xs text-gray-500">
+                                {{ $sourceSettings[$profile->id]['count'] }} eligible source(s)
+                            </div>
 
                         </td>
 
@@ -275,7 +419,7 @@ new class extends Component
                             @php
                                 $profileStatusClass = match ($profile->status) {
                                     'active' => 'bg-green-100 text-green-800',
-                                    'inactive' => 'bg-gray-100 text-gray-600',
+                                    'disabled' => 'bg-gray-100 text-gray-600',
                                     'draft' => 'bg-yellow-100 text-yellow-800',
                                     default => 'bg-gray-100 text-gray-700',
                                 };
@@ -355,7 +499,7 @@ new class extends Component
                             class="px-5 py-12 text-center">
 
                             <p class="font-medium text-gray-700">
-                                No generation profiles found.
+                                No generation profiles match the current filters.
                             </p>
 
                             <a
@@ -450,7 +594,7 @@ new class extends Component
 
                         {{-- Profile --}}
                         <td class="px-5 py-4 text-gray-700">
-                            {{ $run->generationProfile?->name ?? '—' }}
+                            {{ $run->generationProfile?->name ?? 'вЂ”' }}
                         </td>
 
                         {{-- Total Discovery Runs --}}
@@ -508,7 +652,7 @@ new class extends Component
                         <td class="whitespace-nowrap px-5 py-4
                                    text-gray-500">
 
-                            {{ $run->created_at?->format('d.m.Y H:i') ?? '—' }}
+                            {{ $run->created_at?->format('d.m.Y H:i') ?? 'вЂ”' }}
 
                         </td>
 

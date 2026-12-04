@@ -14,8 +14,8 @@ class MarketPayloadBuilder
             'translations',
             'outcomes.translations',
             'selectedImage',
+            'countries',
             'event.category',
-            'event.country',
             'event.sourceArticles',
         ]);
 
@@ -92,8 +92,24 @@ class MarketPayloadBuilder
             );
         }
 
-        $country = $event?->country;
+        /*
+         * Market geography.
+         *
+         * Export only countries assigned directly to the market.
+         * Event and Discovery geography must not be inherited.
+         */
+        $countries = $market->countries
+            ->map(fn ($country) => [
+                'iso2' => strtoupper($country->iso2),
+                'name' => $country->name,
+            ])
+            ->unique('iso2')
+            ->values()
+            ->all();
 
+        /*
+         * Resolution sources.
+         */
         $sources = $event
             ? $event->sourceArticles
                 ->map(function ($article) {
@@ -154,10 +170,7 @@ class MarketPayloadBuilder
                 'name' => $category->name,
             ],
 
-            'country' => $country ? [
-                'iso2' => strtoupper($country->iso2),
-                'name' => $country->name,
-            ] : null,
+            'countries' => $countries,
 
             'country_groups' => [],
 

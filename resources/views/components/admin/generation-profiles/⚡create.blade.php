@@ -1,23 +1,14 @@
 <?php
 
-use App\Models\Category;
-use App\Models\Country;
-use App\Models\CountryGroup;
-use App\Models\Language;
 use App\Models\Source;
-use Livewire\Component;
 use App\Models\GenerationProfile;
+use Livewire\Component;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 
 new class extends Component
 {
     public string $name = '';
-
-    public array $category_ids = [];
-    public array $country_ids = [];
-    public array $country_group_ids = [];
-    public array $language_ids = [];
 
     public string $source_mode = 'all';
     public array $source_ids = [];
@@ -90,42 +81,6 @@ new class extends Component
                 'max:150',
             ],
 
-            'category_ids' => [
-                'required',
-                'array',
-                'min:1',
-            ],
-            'category_ids.*' => [
-                'integer',
-                Rule::exists('categories', 'id')->where('is_active', true),
-            ],
-
-            'country_ids' => [
-                'array',
-            ],
-            'country_ids.*' => [
-                'integer',
-                Rule::exists('countries', 'id')->where('is_active', true),
-            ],
-
-            'country_group_ids' => [
-                'array',
-            ],
-            'country_group_ids.*' => [
-                'integer',
-                Rule::exists('country_groups', 'id')->where('is_active', true),
-            ],
-
-            'language_ids' => [
-                'required',
-                'array',
-                'min:1',
-            ],
-            'language_ids.*' => [
-                'integer',
-                Rule::exists('languages', 'id')->where('is_active', true),
-            ],
-
             'source_mode' => [
                 'required',
                 Rule::in(['all', 'selected']),
@@ -135,6 +90,7 @@ new class extends Component
                 Rule::requiredIf($this->source_mode === 'selected'),
                 'array',
             ],
+
             'source_ids.*' => [
                 'integer',
                 Rule::exists('sources', 'id'),
@@ -177,18 +133,6 @@ new class extends Component
             ],
         ]);
 
-        if (
-            empty($validated['country_ids'])
-            && empty($validated['country_group_ids'])
-        ) {
-            $this->addError(
-                'geography',
-                'Select at least one country or country group.'
-            );
-
-            return;
-        }
-
         $profile = DB::transaction(function () use ($validated) {
             $profile = GenerationProfile::create([
                 'name' => trim($validated['name']),
@@ -199,22 +143,6 @@ new class extends Component
                     ? trim($validated['notes'])
                     : null,
             ]);
-
-            $profile->categories()->sync(
-                $validated['category_ids']
-            );
-
-            $profile->countries()->sync(
-                $validated['country_ids']
-            );
-
-            $profile->countryGroups()->sync(
-                $validated['country_group_ids']
-            );
-
-            $profile->languages()->sync(
-                $validated['language_ids']
-            );
 
             if ($validated['source_mode'] === 'selected') {
                 $profile->sources()->sync(
@@ -237,32 +165,6 @@ new class extends Component
             navigate: true
         );
     }
-
-    public function with(): array
-    {
-        return [
-            'categories' => Category::query()
-                ->where('is_active', true)
-                ->orderBy('sort_order')
-                ->orderBy('name')
-                ->get(),
-
-            'countries' => Country::query()
-                ->where('is_active', true)
-                ->orderBy('name')
-                ->get(),
-
-            'countryGroups' => CountryGroup::query()
-                ->where('is_active', true)
-                ->orderBy('name')
-                ->get(),
-
-            'languages' => Language::query()
-                ->where('is_active', true)
-                ->orderBy('name')
-                ->get(),
-        ];
-    }
 };
 ?>
 
@@ -272,7 +174,7 @@ new class extends Component
             href="{{ route('admin.generation-profiles.index') }}"
             class="text-sm text-gray-500 hover:text-gray-900"
         >
-            ← Back to Generation Profiles
+            &larr; Back to Generation Profiles
         </a>
 
         <h1 class="mt-3 text-3xl font-bold">
@@ -280,7 +182,9 @@ new class extends Component
         </h1>
 
         <p class="mt-2 text-gray-500">
-            Define what content the platform should discover and generate.
+            Select sources and configure generation settings.
+            Categories, geography and languages are automatically
+            inherited from sources when generation starts.
         </p>
     </div>
 

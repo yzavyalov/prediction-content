@@ -11,7 +11,6 @@ class Event extends Model
 {
     protected $fillable = [
         'category_id',
-        'country_id',
         'title',
         'description',
         'status',
@@ -37,11 +36,6 @@ class Event extends Model
         return $this->belongsTo(Category::class);
     }
 
-    public function country(): BelongsTo
-    {
-        return $this->belongsTo(Country::class);
-    }
-
     public function sourceArticles(): BelongsToMany
     {
         return $this->belongsToMany(
@@ -60,12 +54,10 @@ class Event extends Model
         return $this->hasMany(EventTranslation::class);
     }
 
-
     public function marketGenerationRuns(): HasMany
     {
         return $this->hasMany(MarketGenerationRun::class);
     }
-
 
     public function discoveryRuns(): BelongsToMany
     {
@@ -74,6 +66,4 @@ class Event extends Model
             'discovery_run_event'
         )->withTimestamps();
     }
-
-
 }

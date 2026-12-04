@@ -2,18 +2,6 @@
 
 return [
 
-    /*
-    |--------------------------------------------------------------------------
-    | Third Party Services
-    |--------------------------------------------------------------------------
-    |
-    | This file is for storing the credentials for third party services such
-    | as Mailgun, Postmark, AWS and more. This file provides the de facto
-    | location for this type of information, allowing packages to have
-    | a conventional file to locate the various service credentials.
-    |
-    */
-
     'postmark' => [
         'key' => env('POSTMARK_API_KEY'),
     ],
@@ -84,11 +72,31 @@ return [
                 'gemini-3.8-flash'
             ),
         ],
+
+        'resolution_poll_interval' => (int) env(
+            'GEMINI_RESOLUTION_POLL_INTERVAL',
+            60
+        ),
+
+        'resolution_max_wait_seconds' => (int) env(
+            'GEMINI_RESOLUTION_MAX_WAIT_SECONDS',
+            7200
+        ),
     ],
 
     'wrangle' => [
         'url' => env('WRANGLE_API_URL'),
+
         'import_secret' => env('CONTENT_IMPORT_SECRET'),
+
+        'resolution_callback_url' => env(
+            'WRANGLE_RESOLUTION_CALLBACK_URL'
+        ),
+
+        'resolution_callback_max_attempts' => (int) env(
+            'WRANGLE_RESOLUTION_CALLBACK_MAX_ATTEMPTS',
+            10
+        ),
     ],
 
 ];

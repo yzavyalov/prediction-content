@@ -5,7 +5,6 @@ namespace App\Services\Events;
 use App\Models\Event;
 use App\Services\AI\GeminiService;
 use Carbon\CarbonImmutable;
-use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
 use JsonException;
@@ -36,7 +35,6 @@ class EventDeduplicationService
     public function checkMany(
         array $events,
         int $categoryId,
-        ?int $countryId,
         ?int $discoveryRunId = null
     ): array {
         $usage = $this->emptyUsage();
@@ -62,7 +60,6 @@ class EventDeduplicationService
 
             $key = $this->deduplicationKey->make(
                 $categoryId,
-                $countryId,
                 $event['title'],
                 $event['event_at'],
                 $event['event_date']
@@ -84,11 +81,10 @@ class EventDeduplicationService
         }
 
         /*
-         * Load existing events once for this category and GEO.
+         * Load existing events once for this category.
          */
         $existingEvents = Event::query()
             ->where('category_id', $categoryId)
-            ->where('country_id', $countryId)
             ->orderBy('id')
             ->get([
                 'id',
@@ -100,9 +96,19 @@ class EventDeduplicationService
                 'deduplication_key',
             ]);
 
-        $databaseByKey = $existingEvents->keyBy(
-            'deduplication_key'
-        );
+        // Recompute keys without GEO, including historical events.
+        // The lowest database ID wins when historical keys coincide.
+        $databaseByKey = [];
+        foreach ($existingEvents as $event) {
+            $key = $this->deduplicationKey->make(
+                $categoryId,
+                $event->title,
+                $event->event_at?->toIso8601String(),
+                $event->event_date?->format('Y-m-d')
+            );
+
+            $databaseByKey[$key] ??= $event;
+        }
 
         $databaseCandidates = $existingEvents
             ->map(fn (Event $event) => [
@@ -120,7 +126,7 @@ class EventDeduplicationService
          * Exact database matches do not require Gemini.
          */
         foreach ($keys as $key => $id) {
-            $existing = $databaseByKey->get($key);
+            $existing = $databaseByKey[$key] ?? null;
 
             if ($existing === null) {
                 continue;
@@ -211,7 +217,6 @@ class EventDeduplicationService
                     'Event deduplication batch started',
                     [
                         'category_id' => $categoryId,
-                        'country_id' => $countryId,
                         'batch' => $batchIndex + 1,
                         'total_batches' => $totalBatches,
                         'events_count' => count($comparisons),
@@ -320,7 +325,6 @@ class EventDeduplicationService
             'Event deduplication completed',
             [
                 'category_id' => $categoryId,
-                'country_id' => $countryId,
                 'events_count' => count($events),
                 'requests_count' => $requestsCount,
                 'usage' => $usage,
@@ -339,13 +343,11 @@ class EventDeduplicationService
      */
     public function check(
         array $eventData,
-        int $categoryId,
-        ?int $countryId
+        int $categoryId
     ): array {
         $result = $this->checkMany(
             [$eventData],
-            $categoryId,
-            $countryId
+            $categoryId
         );
 
         $decision = $result['decisions']['new_0'];
@@ -604,13 +606,13 @@ class EventDeduplicationService
         );
 
         $text = strtr($text, [
-            'Дѓ' => 'a',
-            'Гў' => 'a',
-            'Г®' => 'i',
-            'И™' => 's',
-            'Еџ' => 's',
-            'И›' => 't',
-            'ЕЈ' => 't',
+            'Р”С“' => 'a',
+            'Р“Сћ' => 'a',
+            'Р“В®' => 'i',
+            'Рв„ў' => 's',
+            'Р•Сџ' => 's',
+            'РвЂє' => 't',
+            'Р•Р€' => 't',
         ]);
 
         $text = preg_replace(

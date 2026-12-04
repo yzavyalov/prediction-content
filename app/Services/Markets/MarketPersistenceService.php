@@ -114,10 +114,6 @@ class MarketPersistenceService
                     ->pluck('id')
                     ->all();
 
-// Always include the original event country.
-                if ($event->country_id !== null) {
-                    $countryIds[] = $event->country_id;
-                }
 
 // Save market countries without duplicates.
                 $market->countries()->sync(array_unique($countryIds));

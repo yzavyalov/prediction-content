@@ -9,7 +9,6 @@ class EventDeduplicationKey
 {
     public function make(
         int $categoryId,
-        ?int $countryId,
         string $title,
         ?string $eventAt,
         ?string $eventDate = null,
@@ -67,12 +66,10 @@ class EventDeduplicationKey
 
         $data = [
             'category_id' => $categoryId,
-            'country_id' => $countryId,
             'title' => $normalizedTitle,
             'event_at' => $normalizedDate,
         ];
 
-        // Preserve the original key for legacy calls.
         if ($eventDate !== null) {
             $data['event_date'] = $eventDate;
         }
