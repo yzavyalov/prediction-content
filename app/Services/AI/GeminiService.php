@@ -2,6 +2,7 @@
 
 namespace App\Services\AI;
 
+use App\Exceptions\GeminiApiException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
 use RuntimeException;
@@ -37,7 +38,6 @@ class GeminiService
      * The caller decides which model should be used.
      * GeminiService does not contain business logic.
      */
-
     public function generate(
         string $model,
         string $prompt,
@@ -83,7 +83,6 @@ class GeminiService
         return $response->json();
     }
 
-
     /**
      * Convenience method for a normal request
      * without Google Search.
@@ -114,7 +113,6 @@ class GeminiService
         );
     }
 
-
     /**
      * Generate a response using URL Context.
      *
@@ -131,28 +129,12 @@ class GeminiService
         );
     }
 
-
-    private function endpoint(): string
-    {
-        return $this->baseUrl . '/interactions';
-    }
-
-    private function ensureSuccessful(Response $response): void
-    {
-        if ($response->successful()) {
-            return;
-        }
-
-        throw new RuntimeException(
-            sprintf(
-                'Gemini API request failed with HTTP %d: %s',
-                $response->status(),
-                $response->body()
-            )
-        );
-    }
-
-
+    /**
+     * Start a background interaction.
+     *
+     * Do not automatically retry submission because
+     * Gemini may have already accepted the request.
+     */
     public function startBackground(
         string $model,
         string $prompt,
@@ -203,8 +185,12 @@ class GeminiService
         return $data;
     }
 
-    public function getBackground(string $interactionId): array
-    {
+    /**
+     * Retrieve an existing background interaction.
+     */
+    public function getBackground(
+        string $interactionId
+    ): array {
         if (!preg_match('/^[A-Za-z0-9_-]+$/', $interactionId)) {
             throw new RuntimeException(
                 'Invalid Gemini interaction ID.'
@@ -233,4 +219,56 @@ class GeminiService
         return $data;
     }
 
+    private function endpoint(): string
+    {
+        return $this->baseUrl . '/interactions';
+    }
+
+    /**
+     * Convert HTTP errors into typed API exceptions.
+     */
+    private function ensureSuccessful(
+        Response $response
+    ): void {
+        if ($response->successful()) {
+            return;
+        }
+
+        throw new GeminiApiException(
+            httpStatus: $response->status(),
+            retryAfter: $this->resolveRetryAfter($response),
+        );
+    }
+
+    /**
+     * Resolve Retry-After into a delay in seconds.
+     *
+     * Supports both delta-seconds and HTTP-date.
+     */
+    private function resolveRetryAfter(
+        Response $response
+    ): ?int {
+        $value = trim(
+            (string) $response->header('Retry-After')
+        );
+
+        if ($value === '') {
+            return null;
+        }
+
+        if (ctype_digit($value)) {
+            return (int) $value;
+        }
+
+        $timestamp = strtotime($value);
+
+        if ($timestamp === false) {
+            return null;
+        }
+
+        return max(
+            0,
+            $timestamp - time()
+        );
+    }
 }

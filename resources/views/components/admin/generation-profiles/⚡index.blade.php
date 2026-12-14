@@ -67,6 +67,11 @@ new class extends Component
         }
     }
 
+    public function stopGeneration(int $id): void
+    {
+        app(\App\Services\Generation\GenerationStopService::class)->stop($id);
+    }
+
     public function formatFreshness(int $minutes): string
     {
         if ($minutes >= 1440 && $minutes % 1440 === 0) {
@@ -178,9 +183,10 @@ new class extends Component
             'languageOptions' => $languageOptions,
 
             'generationRuns' => GenerationRun::query()
-                ->with('generationProfile')
+                ->with(['generationProfile', 'discoveryRuns.extractionBatches', 'linkedMarketGenerationRuns'])
                 ->withCount([
                     'discoveryRuns',
+                    'markets as new_markets_count',
 
                     'discoveryRuns as completed_discovery_runs_count'
                     => fn ($query) =>
@@ -633,6 +639,8 @@ new class extends Component
                                     'completed' => 'bg-green-100 text-green-800',
                                     'failed' => 'bg-red-100 text-red-800',
                                     'running' => 'bg-blue-100 text-blue-800',
+                                    'stopping', 'partially_completed' => 'bg-yellow-100 text-yellow-800',
+                                    'stopped' => 'bg-gray-100 text-gray-700',
                                     'pending' => 'bg-yellow-100 text-yellow-800',
                                     default => 'bg-gray-100 text-gray-700',
                                 };
@@ -643,6 +651,15 @@ new class extends Component
                                          {{ $statusClass }}">
 
                                 {{ ucfirst($run->status) }}
+                            @if(in_array($run->status, ['pending','running'], true))
+                                <button type="button" wire:click="stopGeneration({{ $run->id }})" wire:confirm="Stop this generation?" class="ml-2 text-red-600">Stop</button>
+                            @endif
+                            <div class="text-xs text-gray-500 mt-1">Tokens: {{ number_format($run->total_tokens) }}</div>
+                            @php($batches = $run->discoveryRuns->flatMap->extractionBatches)
+                            <div class="text-xs text-gray-500 mt-1">Extraction: {{ $batches->where('status', 'completed')->count() }} / {{ $batches->count() }}</div>
+                            <div class="text-xs text-gray-500">Deduplication: {{ $batches->sum('deduplication_next_index') }} / {{ $batches->sum('events_count') }}</div>
+                            <div class="text-xs text-gray-500">New: {{ $batches->sum('deduplication_new_count') }} · Duplicates: {{ $batches->sum('deduplication_duplicate_count') }} · Errors: {{ $batches->sum('deduplication_failed_count') }}</div>
+                            <div class="text-xs text-gray-500">New markets: {{ $run->new_markets_count }}</div>
 
                             </span>
 

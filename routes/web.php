@@ -22,9 +22,6 @@ Route::middleware(['auth', 'admin.access'])
         Route::livewire('/discovery', 'admin.discovery.index')
             ->name('discovery.index');
 
-        Route::livewire('/discovery/create', 'admin.discovery.create')
-            ->name('discovery.create');
-
         // Sources
         Route::livewire('/sources', 'admin.sources.index')
             ->name('sources.index');

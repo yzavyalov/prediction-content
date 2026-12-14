@@ -2,19 +2,28 @@
 
 namespace App\Jobs;
 
+use App\Models\GeminiBackgroundRequest;
 use App\Models\MarketResolutionRun;
 use App\Services\Resolution\MarketResolutionService;
 use App\Services\Resolution\MarketResolutionValidationService;
 use App\Services\Resolution\MarketResolutionPersistenceService;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
-use Illuminate\Queue\Middleware\WithoutOverlapping;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
-class CheckMarketResolution implements ShouldQueue
+class CheckMarketResolution implements ShouldQueue, \Illuminate\Contracts\Queue\ShouldBeUniqueUntilProcessing
 {
     use Queueable;
+
+    public function uniqueId(): string
+    {
+        return (string) $this->marketResolutionRunId;
+    }
+
+
+    private const LOCK_SECONDS = 300;
 
     public int $tries = 3;
 
@@ -28,19 +37,33 @@ class CheckMarketResolution implements ShouldQueue
         $this->onQueue('resolution-polling');
     }
 
-    public function middleware(): array
-    {
-        return [
-            (new WithoutOverlapping(
-                'market-resolution-poll-'
-                . $this->marketResolutionRunId
-            ))
-                ->releaseAfter(30)
-                ->expireAfter(180),
-        ];
+    public function handle(
+        MarketResolutionService $resolution,
+        MarketResolutionValidationService $validation,
+        MarketResolutionPersistenceService $persistence,
+    ): void {
+        $lock = Cache::lock(
+            'market-resolution-processing:'
+            . $this->marketResolutionRunId,
+            self::LOCK_SECONDS
+        );
+
+        if (!$lock->get()) {
+            return;
+        }
+
+        try {
+            $this->process(
+                $resolution,
+                $validation,
+                $persistence
+            );
+        } finally {
+            $lock->release();
+        }
     }
 
-    public function handle(
+    private function process(
         MarketResolutionService $resolution,
         MarketResolutionValidationService $validation,
         MarketResolutionPersistenceService $persistence,
@@ -49,125 +72,147 @@ class CheckMarketResolution implements ShouldQueue
             $this->marketResolutionRunId
         );
 
-        if (
-            $run->status
-            !== MarketResolutionRun::STATUS_WAITING
-        ) {
+        if (!$run->isActive()) {
             return;
         }
 
-        /*
-         * Ignore duplicate jobs that arrived before
-         * the next scheduled polling time.
-         */
-
-        if (
-            $run->next_check_at !== null
-            && $run->next_check_at->isFuture()
-        ) {
-            return;
-        }
-
-        if (empty($run->gemini_interaction_id)) {
-            $this->failResolution(
-                $run,
-                $persistence,
-                'Waiting resolution has no Gemini interaction ID.'
-            );
-
-            return;
-        }
-
-        $pollInterval = $this->pollInterval();
-
-        try {
-            $response = $resolution->getBackground($run);
-
-        } catch (Throwable $e) {
+        if ($resolution->requiresLegacyRecovery($run)) {
             Log::warning(
-                'Gemini market resolution polling failed',
+                'Legacy market resolution requires recovery',
                 [
                     'market_resolution_run_id' => $run->id,
-
+                    'remote_market_id' => $run->remote_market_id,
                     'gemini_interaction_id' =>
                         $run->gemini_interaction_id,
-
-                    'message' => $e->getMessage(),
+                    'gemini_stage' => $run->gemini_stage,
                 ]
             );
 
-            if ($this->isTimedOut($run)) {
-                $this->failResolution(
-                    $run,
-                    $persistence,
-                    'Gemini resolution polling exceeded '
-                    . 'the configured waiting time. '
-                    . $e->getMessage()
-                );
+            return;
+        }
 
+        if (
+            $run->status
+            === MarketResolutionRun::STATUS_PENDING
+        ) {
+            if (!$persistence->claim($run)) {
                 return;
             }
 
-            $persistence->savePollingError(
-                $run,
-                $e->getMessage(),
-                $pollInterval
-            );
+            $run->refresh();
+        }
 
-            $this->scheduleNextPoll($run);
-
+        if (!$run->isActive()) {
             return;
+        }
+
+        $request = $resolution->findBackgroundRequest(
+            $run
+        );
+
+        if ($request === null) {
+            $request = $resolution->registerBackgroundRequest(
+                $run
+            );
         }
 
         /*
-         * Check the actual Gemini status before
-         * applying the local waiting timeout.
+         * Ignore early polling jobs.
          *
-         * A completed result must not be discarded
-         * simply because the queue was delayed.
+         * The background request registry is the
+         * authoritative source of polling time.
          */
 
-        if ($resolution->isWaiting($response)) {
-            if ($this->isTimedOut($run)) {
-                $this->failResolution(
-                    $run,
-                    $persistence,
-                    'Gemini background resolution exceeded '
-                    . $this->maxWaitSeconds()
-                    . ' seconds.',
-                    $response
-                );
+        if (
+            !$request->isTerminal()
+            && $request->next_check_at !== null
+            && $request->next_check_at->isFuture()
+        ) {
+            return;
+        }
 
-                return;
-            }
+        $request = $resolution->advanceBackgroundRequest(
+            $run,
+            $request
+        );
 
-            $persistence->scheduleNextPoll(
+        $run = $persistence->syncBackgroundRequest(
+            $run,
+            $request
+        );
+
+        if (!$run->isActive()) {
+            return;
+        }
+
+        if (
+            $request->status
+            === GeminiBackgroundRequest::STATUS_COMPLETED
+        ) {
+            $this->completeResolution(
                 $run,
-                $pollInterval
+                $request,
+                $resolution,
+                $validation,
+                $persistence
             );
-
-            $this->scheduleNextPoll($run);
 
             return;
         }
 
-        if (!$resolution->isCompleted($response)) {
+        if (
+            $request->status
+            === GeminiBackgroundRequest::STATUS_FAILED
+        ) {
             $this->failResolution(
                 $run,
                 $persistence,
-                $resolution->extractError($response),
-                $response
+                $request->error_message
+                ?? 'Gemini background resolution failed.'
             );
 
             return;
         }
 
+        if (
+            $request->status
+            === GeminiBackgroundRequest::STATUS_CANCELLED
+        ) {
+            $this->failResolution(
+                $run,
+                $persistence,
+                $request->error_message
+                ?? 'Gemini background resolution cancelled.'
+            );
+
+            return;
+        }
+
+        $this->scheduleNextPoll(
+            $run,
+            $request
+        );
+    }
+
+    private function completeResolution(
+        MarketResolutionRun $run,
+        GeminiBackgroundRequest $request,
+        MarketResolutionService $resolution,
+        MarketResolutionValidationService $validation,
+        MarketResolutionPersistenceService $persistence,
+    ): void {
         /*
-         * Gemini completed the interaction.
+         * Checkpoint retrieval errors are not
+         * resolution validation errors.
          *
-         * Extract and validate the result before
-         * allowing it to be persisted.
+         * Allow Laravel to retry the job if the
+         * stored response is temporarily unavailable.
          */
+
+        $response = $resolution->getCompletedResponse(
+            $run,
+            $request
+        );
 
         try {
             $result = $resolution->extractResult(
@@ -197,10 +242,11 @@ class CheckMarketResolution implements ShouldQueue
         }
 
         /*
-         * Persistence errors are not validation errors.
+         * Persistence errors must not cause
+         * another paid Gemini submission.
          *
-         * Let Laravel retry the job if the database
-         * is temporarily unavailable.
+         * The completed response remains available
+         * in the background checkpoint.
          */
 
         $run = $persistence->saveResult(
@@ -219,6 +265,7 @@ class CheckMarketResolution implements ShouldQueue
             [
                 'market_resolution_run_id' => $run->id,
                 'remote_market_id' => $run->remote_market_id,
+                'gemini_background_request_id' => $request->id,
                 'status' => $run->status,
                 'winning_outcome_id' => $run->winning_outcome_id,
                 'input_tokens' => $run->input_tokens,
@@ -230,62 +277,88 @@ class CheckMarketResolution implements ShouldQueue
     }
 
     private function scheduleNextPoll(
-        MarketResolutionRun $run
+        MarketResolutionRun $run,
+        GeminiBackgroundRequest $request,
     ): void {
-        $run->refresh();
-
-        if (
-            $run->status
-            !== MarketResolutionRun::STATUS_WAITING
-        ) {
+        if (!$run->isActive() || $request->isTerminal()) {
             return;
         }
 
-        self::dispatch($run->id)
-            ->delay(
-                $run->next_check_at
-                ?? now()->addSeconds(
-                $this->pollInterval()
-            )
-            );
-    }
+        /*
+         * Uncertain submissions require recovery.
+         *
+         * Never create an endless polling chain
+         * for a request without a confirmed
+         * interaction ID.
+         */
 
-    private function pollInterval(): int
-    {
-        return max(
-            10,
+        if (in_array(
+            $request->status,
+            [
+                GeminiBackgroundRequest::STATUS_SUBMITTING,
+                GeminiBackgroundRequest::STATUS_UNCERTAIN,
+            ],
+            true
+        )) {
+            Log::warning(
+                'Market resolution requires submission recovery',
+                [
+                    'market_resolution_run_id' => $run->id,
+                    'gemini_background_request_id' => $request->id,
+                    'gemini_request_status' => $request->status,
+                ]
+            );
+
+            return;
+        }
+
+        /*
+         * A running request without next_check_at
+         * has suspended polling.
+         *
+         * Recovery must explicitly resume it.
+         */
+
+        if (
+            $request->status
+            === GeminiBackgroundRequest::STATUS_RUNNING
+            && $request->next_check_at === null
+        ) {
+            Log::warning(
+                'Market resolution polling suspended',
+                [
+                    'market_resolution_run_id' => $run->id,
+                    'gemini_background_request_id' => $request->id,
+                    'gemini_interaction_id' => $request->interaction_id,
+                    'network_attempts' => $request->network_attempts,
+                ]
+            );
+
+            return;
+        }
+
+        $pollInterval = max(
+            1,
             (int) config(
-                'services.gemini.resolution_poll_interval',
+                'services.gemini.background.poll_interval',
                 60
             )
         );
-    }
 
-    private function maxWaitSeconds(): int
-    {
-        return max(
-            60,
-            (int) config(
-                'services.gemini.resolution_max_wait_seconds',
-                7200
-            )
+        $delay = now()->addSeconds(
+            $pollInterval
         );
-    }
 
-    private function isTimedOut(
-        MarketResolutionRun $run
-    ): bool {
-        $startedAt = $run->gemini_started_at
-            ?? $run->started_at;
-
-        if ($startedAt === null) {
-            return true;
+        if (
+            $request->next_check_at !== null
+            && $request->next_check_at->greaterThan($delay)
+        ) {
+            $delay = $request->next_check_at;
         }
 
-        return $startedAt
-            ->copy()
-            ->addSeconds($this->maxWaitSeconds())
-            ->isPast();
+        self::dispatch($run->id)
+            ->onQueue('resolution-polling')
+            ->delay($delay);
     }
 
     private function failResolution(
@@ -307,7 +380,6 @@ class CheckMarketResolution implements ShouldQueue
                 'remote_market_id' => $run->remote_market_id,
                 'gemini_interaction_id' =>
                     $run->gemini_interaction_id,
-
                 'message' => $message,
             ]
         );
@@ -325,15 +397,18 @@ class CheckMarketResolution implements ShouldQueue
                 'market_resolution_run_id' =>
                     $this->marketResolutionRunId,
 
-                'message' => $exception?->getMessage(),
+                'exception_type' => $exception !== null
+                    ? get_class($exception)
+                    : null,
             ]
         );
 
         /*
-         * Keep the persisted resolution state.
+         * Preserve the business state and
+         * the background request registry.
          *
-         * The recovery scheduler will resume polling
-         * if the run is still waiting.
+         * The recovery scheduler must resume
+         * unfinished resolution processing.
          */
     }
 }

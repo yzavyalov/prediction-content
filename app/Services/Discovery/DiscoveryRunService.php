@@ -2,9 +2,6 @@
 
 namespace App\Services\Discovery;
 
-use App\Models\Category;
-use App\Models\Country;
-use App\Models\CountryGroup;
 use App\Models\DiscoveryRun;
 use App\Models\GenerationProfile;
 use App\Models\Source;
@@ -23,8 +20,6 @@ class DiscoveryRunService
     public function create(
         GenerationProfile $profile,
         Source $source,
-        Category $category,
-        Country|CountryGroup $geo,
         CarbonInterface $from,
         CarbonInterface $to,
         ?int $generationRunId = null,
@@ -39,9 +34,6 @@ class DiscoveryRunService
             'generation_run_id' => $generationRunId,
             'generation_profile_id' => $profile->id,
             'source_id' => $source->id,
-            'category_id' => $category->id,
-            'geo_type' => $this->geoType($geo),
-            'geo_id' => $geo->id,
             'window_from' => $from,
             'window_to' => $to,
             'status' => 'pending',
@@ -297,14 +289,5 @@ class DiscoveryRunService
         ]);
 
         return $run->refresh();
-    }
-
-    private function geoType(
-        Country|CountryGroup $geo,
-    ): string {
-        return match (true) {
-            $geo instanceof Country => 'country',
-            $geo instanceof CountryGroup => 'country_group',
-        };
     }
 }

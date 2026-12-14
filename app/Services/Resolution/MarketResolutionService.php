@@ -2,21 +2,67 @@
 
 namespace App\Services\Resolution;
 
+use App\Models\GeminiBackgroundRequest;
 use App\Models\MarketResolutionRun;
-use App\Services\AI\GeminiService;
+use App\Services\AI\GeminiBackgroundCoordinator;
 use RuntimeException;
 
 class MarketResolutionService
 {
+    private const STAGE_GOOGLE_SEARCH = 'google_search';
+
     public function __construct(
-        private readonly GeminiService $gemini,
         private readonly MarketResolutionPromptBuilder $promptBuilder,
+        private readonly GeminiBackgroundCoordinator $coordinator,
     ) {
     }
 
-    public function startBackground(
+    public function findBackgroundRequest(
         MarketResolutionRun $run
-    ): array {
+    ): ?GeminiBackgroundRequest {
+        $requestKey = $this->coordinator->makeRequestKey(
+            requestType: GeminiBackgroundRequest::TYPE_RESOLUTION,
+            ownerId: $run->id,
+            stage: self::STAGE_GOOGLE_SEARCH,
+        );
+
+        return GeminiBackgroundRequest::query()
+            ->where('request_key', $requestKey)
+            ->first();
+    }
+
+    public function registerBackgroundRequest(
+        MarketResolutionRun $run
+    ): GeminiBackgroundRequest {
+        $run->refresh();
+
+        $existing = $this->findBackgroundRequest($run);
+
+        if ($existing !== null) {
+            return $existing;
+        }
+
+        if (
+            $run->status
+            !== MarketResolutionRun::STATUS_PROCESSING
+        ) {
+            throw new RuntimeException(
+                'Market resolution is not processing.'
+            );
+        }
+
+        if ($this->requiresLegacyRecovery($run)) {
+            throw new RuntimeException(
+                'Legacy Gemini resolution requires recovery.'
+            );
+        }
+
+        if ($run->gemini_stage !== 'preparing') {
+            throw new RuntimeException(
+                'Market resolution is not prepared for submission.'
+            );
+        }
+
         $model = (string) config(
             'services.gemini.models.resolution'
         );
@@ -27,39 +73,159 @@ class MarketResolutionService
             );
         }
 
-        return $this->gemini->startBackground(
+        return $this->coordinator->register(
+            requestType: GeminiBackgroundRequest::TYPE_RESOLUTION,
+            ownerId: $run->id,
+            stage: self::STAGE_GOOGLE_SEARCH,
             model: $model,
             prompt: $this->promptBuilder->build($run),
             googleSearch: true,
             urlContext: false,
+            context: [
+                'market_resolution_run_id' => $run->id,
+                'request_id' => $run->request_id,
+                'remote_market_id' => $run->remote_market_id,
+                'question' => $run->question,
+                'description' => $run->description,
+                'outcomes' => $run->outcomes,
+            ],
         );
     }
 
-    public function getBackground(
-        MarketResolutionRun $run
+    public function advanceBackgroundRequest(
+        MarketResolutionRun $run,
+        GeminiBackgroundRequest $request,
+    ): GeminiBackgroundRequest {
+        $request->refresh();
+
+        $this->ensureRequestOwnership($run, $request);
+
+        return match ($request->status) {
+            GeminiBackgroundRequest::STATUS_PENDING,
+            GeminiBackgroundRequest::STATUS_RESERVED =>
+            $this->coordinator->submit(
+                $request->id,
+                fn (): bool => $this->canSubmit(
+                    $run->id,
+                    true
+                ),
+            ),
+
+            GeminiBackgroundRequest::STATUS_SUBMITTING,
+            GeminiBackgroundRequest::STATUS_UNCERTAIN =>
+            $this->coordinator->recover(
+                $request->id
+            ),
+
+            GeminiBackgroundRequest::STATUS_RUNNING =>
+            $this->coordinator->poll(
+                $request->id
+            ),
+
+            default => $request,
+        };
+    }
+
+    public function getCompletedResponse(
+        MarketResolutionRun $run,
+        GeminiBackgroundRequest $request,
     ): array {
-        $interactionId = trim(
-            (string) $run->gemini_interaction_id
+        $this->ensureRequestOwnership($run, $request);
+
+        $response = $this->coordinator->getResult(
+            $request->id
         );
 
-        if ($interactionId === '') {
+        if ($response === null) {
             throw new RuntimeException(
-                'Gemini interaction ID is missing.'
+                'Completed Gemini resolution response is missing.'
             );
         }
 
-        return $this->gemini->getBackground(
-            $interactionId
+        return $response;
+    }
+
+    public function requiresLegacyRecovery(
+        MarketResolutionRun $run
+    ): bool {
+        if ($this->findBackgroundRequest($run) !== null) {
+            return false;
+        }
+
+        if (filled($run->gemini_interaction_id)) {
+            return true;
+        }
+
+        if (
+            $run->status
+            === MarketResolutionRun::STATUS_WAITING
+        ) {
+            return true;
+        }
+
+        return in_array(
+            $run->gemini_stage,
+            [
+                'starting',
+                'submission_uncertain',
+                'google_search',
+            ],
+            true
         );
     }
 
-    public function isWaiting(array $response): bool
-    {
-        return in_array(
-            $response['status'] ?? null,
-            ['queued', 'in_progress'],
-            true
+    private function canSubmit(
+        int $runId,
+        bool $lockForUpdate = false,
+    ): bool {
+        $query = MarketResolutionRun::query()
+            ->whereKey($runId);
+
+        if ($lockForUpdate) {
+            $query->lockForUpdate();
+        }
+
+        $run = $query->first();
+
+        if ($run === null) {
+            return false;
+        }
+
+        if (
+            $run->status
+            !== MarketResolutionRun::STATUS_PROCESSING
+        ) {
+            return false;
+        }
+
+        if (filled($run->gemini_interaction_id)) {
+            return false;
+        }
+
+        return true;
+    }
+
+    private function ensureRequestOwnership(
+        MarketResolutionRun $run,
+        GeminiBackgroundRequest $request,
+    ): void {
+        $expectedKey = $this->coordinator->makeRequestKey(
+            requestType: GeminiBackgroundRequest::TYPE_RESOLUTION,
+            ownerId: $run->id,
+            stage: self::STAGE_GOOGLE_SEARCH,
         );
+
+        if (
+            $request->request_type
+            !== GeminiBackgroundRequest::TYPE_RESOLUTION
+            || (int) $request->owner_id !== (int) $run->id
+            || $request->stage !== self::STAGE_GOOGLE_SEARCH
+            || $request->request_key !== $expectedKey
+        ) {
+            throw new RuntimeException(
+                'Gemini request does not belong to this resolution.'
+            );
+        }
     }
 
     public function isCompleted(array $response): bool
@@ -199,26 +365,5 @@ class MarketResolutionService
                 (int) ($usage['total_output_tokens'] ?? 0)
             ),
         ];
-    }
-
-    public function extractError(array $response): string
-    {
-        $status = $response['status'] ?? 'unknown';
-
-        $error = $response['error'] ?? null;
-
-        if (is_array($error)) {
-            $error = json_encode(
-                $error,
-                JSON_UNESCAPED_UNICODE
-                | JSON_UNESCAPED_SLASHES
-            );
-        }
-
-        if (!is_string($error) || trim($error) === '') {
-            return "Gemini interaction ended with status: {$status}.";
-        }
-
-        return "Gemini interaction status: {$status}. {$error}";
     }
 }

@@ -11,6 +11,7 @@ class GenerationRun extends Model
 {
     protected $fillable = [
         'generation_profile_id',
+        'source_settings',
         'status',
         'started_at',
         'finished_at',
@@ -31,6 +32,8 @@ class GenerationRun extends Model
     protected function casts(): array
     {
         return [
+            'source_settings' => 'array',
+
             'started_at' => 'datetime',
             'finished_at' => 'datetime',
 
@@ -65,7 +68,6 @@ class GenerationRun extends Model
     {
         return $this->hasMany(Market::class);
     }
-
 
     public function marketGenerationRuns(): HasMany
     {

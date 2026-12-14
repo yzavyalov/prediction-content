@@ -5,7 +5,8 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
-use InvalidArgumentException;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class DiscoveryRun extends Model
 {
@@ -13,9 +14,6 @@ class DiscoveryRun extends Model
         'generation_run_id',
         'generation_profile_id',
         'source_id',
-        'category_id',
-        'geo_type',
-        'geo_id',
         'window_from',
         'window_to',
         'status',
@@ -29,6 +27,8 @@ class DiscoveryRun extends Model
         'output_tokens',
         'total_tokens',
         'error_message',
+        'adaptive_stage',
+        'crawl_diagnostics',
 
         // Event Processing
         'events_status',
@@ -46,6 +46,7 @@ class DiscoveryRun extends Model
     {
         return [
             'generation_run_id' => 'integer',
+            'crawl_diagnostics' => 'array',
             'window_from' => 'datetime',
             'window_to' => 'datetime',
             'started_at' => 'datetime',
@@ -84,30 +85,29 @@ class DiscoveryRun extends Model
         return $this->belongsTo(Source::class);
     }
 
-    public function category(): BelongsTo
-    {
-        return $this->belongsTo(Category::class);
-    }
-
-    public function resolveGeo(): Country|CountryGroup
-    {
-        return match ($this->geo_type) {
-            'country' => Country::findOrFail($this->geo_id),
-            'country_group' => CountryGroup::findOrFail($this->geo_id),
-            default => throw new InvalidArgumentException(
-                "Unsupported Discovery Run geo_type: {$this->geo_type}"
-            ),
-        };
-    }
-
     public function sourceArticles(): BelongsToMany
     {
         return $this->belongsToMany(
             SourceArticle::class,
             'discovery_run_articles'
-        )->withPivot('created_at');
+        )->withPivot([
+            'created_at',
+            'event_extraction_batch_id',
+        ]);
     }
 
+    public function sourceAnalysis(): HasOne
+    {
+        return $this->hasOne(DiscoverySourceAnalysis::class);
+    }
+
+    public function extractionBatches(): HasMany
+    {
+        return $this->hasMany(
+            EventExtractionBatch::class,
+            'discovery_run_id'
+        );
+    }
 
     public function events(): BelongsToMany
     {
@@ -116,5 +116,4 @@ class DiscoveryRun extends Model
             'discovery_run_event'
         )->withTimestamps();
     }
-
 }

@@ -10,9 +10,15 @@ use Illuminate\Queue\Middleware\WithoutOverlapping;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
-class SendMarketResolutionResult implements ShouldQueue
+class SendMarketResolutionResult implements ShouldQueue, \Illuminate\Contracts\Queue\ShouldBeUniqueUntilProcessing
 {
     use Queueable;
+
+    public function uniqueId(): string
+    {
+        return (string) $this->marketResolutionRunId;
+    }
+
 
     public int $tries = 3;
 

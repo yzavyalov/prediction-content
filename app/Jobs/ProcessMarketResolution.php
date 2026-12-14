@@ -8,13 +8,15 @@ use App\Services\Resolution\MarketResolutionPersistenceService;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
-use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
 class ProcessMarketResolution implements ShouldQueue, ShouldBeUnique
 {
     use Queueable;
+
+    private const LOCK_SECONDS = 300;
 
     public int $tries = 1;
 
@@ -38,140 +40,128 @@ class ProcessMarketResolution implements ShouldQueue, ShouldBeUnique
         MarketResolutionService $resolution,
         MarketResolutionPersistenceService $persistence,
     ): void {
+        $lock = Cache::lock(
+            'market-resolution-processing:'
+            . $this->marketResolutionRunId,
+            self::LOCK_SECONDS
+        );
+
+        if (!$lock->get()) {
+            return;
+        }
+
+        try {
+            $this->process(
+                $resolution,
+                $persistence
+            );
+        } finally {
+            $lock->release();
+        }
+    }
+
+    private function process(
+        MarketResolutionService $resolution,
+        MarketResolutionPersistenceService $persistence,
+    ): void {
         $run = MarketResolutionRun::findOrFail(
             $this->marketResolutionRunId
         );
 
-        if (
-            $run->status
-            !== MarketResolutionRun::STATUS_PENDING
-        ) {
+        if (!$run->isActive()) {
             return;
         }
 
-        if (!$persistence->claim($run)) {
-            return;
-        }
+        /*
+         * Never automatically resubmit a legacy
+         * Gemini interaction that is missing
+         * from the new background request registry.
+         */
 
-        $run->refresh();
-
-        $pollInterval = max(
-            10,
-            (int) config(
-                'services.gemini.resolution_poll_interval',
-                60
-            )
-        );
-
-        try {
-            $response = $resolution->startBackground($run);
-
-        } catch (ConnectionException $e) {
-            /*
-             * Gemini may have accepted the paid request
-             * before the connection was interrupted.
-             *
-             * Do not submit another request automatically.
-             */
-
-            $persistence->markSubmissionUncertain(
-                $run,
-                $e->getMessage()
-            );
-
+        if ($resolution->requiresLegacyRecovery($run)) {
             Log::warning(
-                'Market resolution submission uncertain',
+                'Legacy market resolution requires recovery',
                 [
                     'market_resolution_run_id' => $run->id,
                     'remote_market_id' => $run->remote_market_id,
-                    'message' => $e->getMessage(),
+                    'gemini_interaction_id' =>
+                        $run->gemini_interaction_id,
+                    'gemini_stage' => $run->gemini_stage,
                 ]
             );
 
             return;
+        }
 
-        } catch (Throwable $e) {
-            /*
-             * A confirmed client-side HTTP rejection
-             * can be marked as failed.
-             *
-             * Other submission errors are treated
-             * conservatively as uncertain.
-             */
-
-            if (preg_match(
-                '/Gemini API request failed with HTTP 4\d{2}:/',
-                $e->getMessage()
-            )) {
-                $persistence->markFailed(
-                    $run,
-                    $e->getMessage()
-                );
-
-                SendMarketResolutionResult::dispatch($run->id);
-
+        if (
+            $run->status
+            === MarketResolutionRun::STATUS_PENDING
+        ) {
+            if (!$persistence->claim($run)) {
                 return;
             }
 
-            $persistence->markSubmissionUncertain(
-                $run,
-                $e->getMessage()
-            );
+            $run->refresh();
+        }
 
-            Log::error(
-                'Market resolution background start uncertain',
-                [
-                    'market_resolution_run_id' => $run->id,
-                    'remote_market_id' => $run->remote_market_id,
-                    'message' => $e->getMessage(),
-                ]
-            );
-
+        if (!$run->isActive()) {
             return;
         }
 
-        try {
-            $run = $persistence->markWaiting(
-                $run,
-                $response,
-                $pollInterval
-            );
+        $request = $resolution->findBackgroundRequest(
+            $run
+        );
 
-        } catch (Throwable $e) {
-            $persistence->markSubmissionUncertain(
-                $run,
-                $e->getMessage()
+        if ($request === null) {
+            $request = $resolution->registerBackgroundRequest(
+                $run
             );
-
-            Log::error(
-                'Failed to persist Gemini resolution interaction',
-                [
-                    'market_resolution_run_id' => $run->id,
-                    'gemini_interaction_id' => $response['id'] ?? null,
-                    'message' => $e->getMessage(),
-                ]
-            );
-
-            throw $e;
         }
+
+        $request = $resolution->advanceBackgroundRequest(
+            $run,
+            $request
+        );
+
+        $run = $persistence->syncBackgroundRequest(
+            $run,
+            $request
+        );
+
+        if (!$run->isActive()) {
+            return;
+        }
+
+        /*
+         * All further processing is handled by
+         * CheckMarketResolution, including terminal
+         * Gemini responses that still need business
+         * validation and persistence.
+         */
+
+        $delay = now();
 
         if (
-            $run->status
-            !== MarketResolutionRun::STATUS_WAITING
+            !$request->isTerminal()
+            && $request->next_check_at !== null
+            && $request->next_check_at->isFuture()
         ) {
-            return;
+            $delay = $request->next_check_at;
         }
 
         CheckMarketResolution::dispatch($run->id)
-            ->delay($run->next_check_at);
+            ->onQueue('resolution-polling')
+            ->delay($delay);
 
         Log::info(
-            'Market resolution background started',
+            'Market resolution background processing initialized',
             [
                 'market_resolution_run_id' => $run->id,
                 'remote_market_id' => $run->remote_market_id,
-                'gemini_interaction_id' =>
-                    $run->gemini_interaction_id,
+                'gemini_background_request_id' => $request->id,
+                'gemini_interaction_id' => $request->interaction_id,
+                'gemini_request_status' => $request->status,
+                'resolution_status' => $run->status,
             ]
         );
     }
@@ -184,15 +174,18 @@ class ProcessMarketResolution implements ShouldQueue, ShouldBeUnique
                 'market_resolution_run_id' =>
                     $this->marketResolutionRunId,
 
-                'message' => $exception?->getMessage(),
+                'exception_type' => $exception !== null
+                    ? get_class($exception)
+                    : null,
             ]
         );
 
         /*
-         * Do not automatically reset the run to pending.
+         * Do not reset the resolution to pending.
          *
-         * The Gemini submission may already have succeeded.
-         * Recovery must inspect the persisted state.
+         * The background request registry and
+         * checkpoints must be inspected before
+         * any further submission attempt.
          */
     }
 }

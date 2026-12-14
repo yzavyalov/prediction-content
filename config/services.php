@@ -73,6 +73,16 @@ return [
             ),
         ],
 
+        /*
+        |--------------------------------------------------------------------------
+        | Legacy market resolution settings
+        |--------------------------------------------------------------------------
+        |
+        | Keep these settings until the existing resolution jobs
+        | are fully migrated to GeminiBackgroundCoordinator.
+        |
+        */
+
         'resolution_poll_interval' => (int) env(
             'GEMINI_RESOLUTION_POLL_INTERVAL',
             60
@@ -82,12 +92,121 @@ return [
             'GEMINI_RESOLUTION_MAX_WAIT_SECONDS',
             7200
         ),
+
+        /*
+        |--------------------------------------------------------------------------
+        | Background interactions
+        |--------------------------------------------------------------------------
+        */
+
+        'background' => [
+            'poll_interval' => (int) env(
+                'GEMINI_BACKGROUND_POLL_INTERVAL',
+                60
+            ),
+
+            'max_wait_seconds' => (int) env(
+                'GEMINI_BACKGROUND_MAX_WAIT_SECONDS',
+                7200
+            ),
+
+            'extended_poll_interval' => (int) env(
+                'GEMINI_BACKGROUND_EXTENDED_POLL_INTERVAL',
+                300
+            ),
+
+            'network_retries' => (int) env(
+                'GEMINI_BACKGROUND_NETWORK_RETRIES',
+                3
+            ),
+
+            'reservation_timeout' => (int) env(
+                'GEMINI_BACKGROUND_RESERVATION_TIMEOUT',
+                300
+            ),
+        ],
+
+        /*
+        |--------------------------------------------------------------------------
+        | Global background concurrency limits
+        |--------------------------------------------------------------------------
+        */
+
+        'concurrency' => [
+            'total' => (int) env(
+                'GEMINI_CONCURRENCY_TOTAL',
+                10
+            ),
+
+            'extraction' => (int) env(
+                'GEMINI_CONCURRENCY_EXTRACTION',
+                1
+            ),
+
+            'deduplication' => (int) env(
+                'GEMINI_CONCURRENCY_DEDUPLICATION',
+                1
+            ),
+
+            'generation' => (int) env(
+                'GEMINI_CONCURRENCY_GENERATION',
+                5
+            ),
+
+            'resolution' => (int) env(
+                'GEMINI_CONCURRENCY_RESOLUTION',
+                3
+            ),
+        ],
+
+        /*
+        |--------------------------------------------------------------------------
+        | Adaptive load control
+        |--------------------------------------------------------------------------
+        */
+
+        'load_control' => [
+            'pause_seconds' => (int) env(
+                'GEMINI_LOAD_CONTROL_PAUSE_SECONDS',
+                60
+            ),
+
+            'recovery_success_threshold' => (int) env(
+                'GEMINI_LOAD_CONTROL_RECOVERY_SUCCESS_THRESHOLD',
+                10
+            ),
+
+            'recovery_interval_seconds' => (int) env(
+                'GEMINI_LOAD_CONTROL_RECOVERY_INTERVAL_SECONDS',
+                60
+            ),
+        ],
+
+        /*
+        |--------------------------------------------------------------------------
+        | Event processing batches
+        |--------------------------------------------------------------------------
+        */
+
+        'batches' => [
+            'extraction' => (int) env(
+                'GEMINI_EXTRACTION_BATCH_SIZE',
+                10
+            ),
+
+            'deduplication' => (int) env(
+                'GEMINI_DEDUPLICATION_BATCH_SIZE',
+                1
+            ),
+        ],
     ],
 
     'wrangle' => [
         'url' => env('WRANGLE_API_URL'),
 
         'import_secret' => env('CONTENT_IMPORT_SECRET'),
+
+        'instance_id' => env('WRANGLE_INSTANCE_ID', 0),
 
         'resolution_callback_url' => env(
             'WRANGLE_RESOLUTION_CALLBACK_URL'

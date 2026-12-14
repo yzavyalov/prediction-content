@@ -4,377 +4,365 @@ namespace App\Services\Events;
 
 use App\Models\DiscoveryRun;
 use App\Models\Event;
+use App\Models\EventExtractionBatch;
+use App\Models\GenerationRun;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
 use RuntimeException;
 
 class EventPersistenceService
 {
     public function __construct(
-        private readonly EventDeduplicationService $deduplication,
         private readonly EventDeduplicationKey $deduplicationKey,
+        private readonly EventCategoryResolver $categoryResolver,
     ) {
     }
 
+    /*
+    |--------------------------------------------------------------------------
+    | Persist one deduplicated event
+    |--------------------------------------------------------------------------
+    */
+
     public function persist(
-        DiscoveryRun $run,
-        array $events
+        EventExtractionBatch $batch,
+        array $eventData,
+        array $decision
     ): array {
-        if ($run->status !== 'completed') {
-            throw new InvalidArgumentException(
-                'Events can only be saved from a completed Discovery Run.'
-            );
-        }
+        $this->validateDecision($decision);
 
-        $emptyUsage = [
-            'total_input_tokens' => 0,
-            'total_output_tokens' => 0,
-            'total_tokens' => 0,
-        ];
-
-        if ($events === []) {
-            return [
-                'events' => [],
-                'created_count' => 0,
-                'existing_count' => 0,
-                'attached_articles_count' => 0,
-                'usage' => $emptyUsage,
-                'deduplication_requests_count' => 0,
-            ];
-        }
-
-        $allowedArticleIds = $run->sourceArticles()
-            ->pluck('source_articles.id')
-            ->map(fn ($id) => (int) $id)
-            ->all();
-
-        $allowedArticleIds = array_fill_keys(
-            $allowedArticleIds,
-            true
-        );
-
-        $locale = (string) $run->source->language->code;
-
-        /*
-         * Phase 1: validate and normalize all extracted events.
-         */
-        $preparedEvents = [];
-
-        foreach (array_values($events) as $index => $data) {
-            $this->validateEvent(
-                $data,
-                $allowedArticleIds
-            );
-
-            $title = trim($data['title']);
-
-            $description = trim($data['description']);
-
-            $eventAt = $data['event_at'] !== null
-                ? CarbonImmutable::parse($data['event_at'])
-                    ->utc()
-                    ->toIso8601String()
-                : null;
-
-            $eventDate = $data['event_date'];
-
-            $key = $this->deduplicationKey->make(
-                (int) $run->category_id,
-                $title,
-                $eventAt,
-                $eventDate
-            );
-
-            $preparedEvents['new_' . $index] = [
-                'title' => $title,
-                'description' => $description,
-                'event_type' => $data['event_type'],
-                'event_date' => $eventDate,
-                'event_at' => $eventAt,
-                'article_ids' => array_values(
-                    array_unique($data['article_ids'])
-                ),
-                'deduplication_key' => $key,
-            ];
-        }
-
-        /*
-         * Phase 2: run batched semantic deduplication.
-         *
-         * All external API requests are executed
-         * outside the database transaction.
-         */
-        Log::info(
-            'Event persistence deduplication started',
-            [
-                'discovery_run_id' => $run->id,
-                'events_count' => count($preparedEvents),
-            ]
-        );
-
-        $deduplicationResult = $this->deduplication->checkMany(
-            events: array_values($preparedEvents),
-            categoryId: (int) $run->category_id,
-            discoveryRunId: (int) $run->id
-        );
-
-        $decisions = $deduplicationResult['decisions'] ?? [];
-
-        $usage = $deduplicationResult['usage']
-            ?? $emptyUsage;
-
-        $requestsCount = (int) (
-            $deduplicationResult['requests_count'] ?? 0
-        );
-
-        if (count($decisions) !== count($preparedEvents)) {
-            throw new RuntimeException(
-                'Incomplete event deduplication result.'
-            );
-        }
-
-        /*
-         * Phase 3: validate decisions before saving.
-         *
-         * Uncertain decisions must not silently merge
-         * unrelated events or create possible duplicates.
-         */
-        foreach ($preparedEvents as $id => $data) {
-            $decision = $decisions[$id] ?? null;
-
-            if (!is_array($decision)) {
-                throw new RuntimeException(
-                    'Missing deduplication decision for ' . $id
-                );
-            }
-
-            $type = $decision['decision'] ?? null;
-
-            if ($type === 'uncertain') {
-                Log::warning(
-                    'Uncertain event deduplication decision',
-                    [
-                        'discovery_run_id' => $run->id,
-                        'incoming_id' => $id,
-                        'title' => $data['title'],
-                        'reason' => $decision['reason'] ?? null,
-                    ]
-                );
-
-                throw new RuntimeException(
-                    'Event deduplication is uncertain: '
-                    . ($decision['reason'] ?? $id)
-                );
-            }
-
-            if (!in_array(
-                $type,
-                ['new', 'existing'],
-                true
-            )) {
-                throw new RuntimeException(
-                    'Invalid event deduplication decision.'
-                );
-            }
-
-            if ($type === 'new') {
-                if (($decision['event_id'] ?? null) !== null) {
-                    throw new RuntimeException(
-                        'New event must not have a target ID.'
-                    );
-                }
-
-                continue;
-            }
-
-            $targetId = $decision['event_id'] ?? null;
-
-            if (!is_string($targetId)) {
-                throw new RuntimeException(
-                    'Invalid duplicate event reference.'
-                );
-            }
-
-            if (preg_match('/^db_[1-9]\d*$/', $targetId)) {
-                continue;
-            }
-
-            if (
-                $targetId === $id
-                || !isset($preparedEvents[$targetId])
-                || ($decisions[$targetId]['decision'] ?? null)
-                !== 'new'
+        return DB::transaction(
+            function () use (
+                $batch,
+                $eventData,
+                $decision
             ) {
-                throw new RuntimeException(
-                    'Invalid canonical incoming event reference.'
-                );
-            }
-        }
+                $lockedBatch = EventExtractionBatch::query()
+                    ->lockForUpdate()
+                    ->findOrFail($batch->id);
 
-        /*
-         * Phase 4: group article references by canonical event.
-         */
-        $groups = [];
-
-        foreach ($preparedEvents as $id => $data) {
-            $decision = $decisions[$id];
-
-            $targetId = $decision['decision'] === 'new'
-                ? $id
-                : $decision['event_id'];
-
-            if (!isset($groups[$targetId])) {
-                $groups[$targetId] = [
-                    'article_ids' => [],
-                    'occurrences' => 0,
-                ];
-            }
-
-            $groups[$targetId]['article_ids'] =
-                array_values(
-                    array_unique(
-                        array_merge(
-                            $groups[$targetId]['article_ids'],
-                            $data['article_ids']
-                        )
-                    )
-                );
-
-            $groups[$targetId]['occurrences']++;
-        }
-
-        /*
-         * Phase 5: save all canonical events atomically.
-         *
-         * No external API calls inside the transaction.
-         */
-        $result = DB::transaction(function () use (
-            $run,
-            $preparedEvents,
-            $groups,
-            $locale
-        ) {
-            $createdCount = 0;
-            $existingCount = 0;
-            $attachedCount = 0;
-            $savedEvents = [];
-
-            foreach ($groups as $targetId => $group) {
-                /*
-                 * Existing database event.
-                 */
-                if (str_starts_with($targetId, 'db_')) {
-                    $eventId = (int) substr(
-                        $targetId,
-                        3
+                if (
+                    !$lockedBatch->isCompleted()
+                    || !$lockedBatch->isDeduplicationRunning()
+                ) {
+                    throw new RuntimeException(
+                        'Extraction batch is not available for event persistence.'
                     );
-
-                    $event = Event::query()
-                        ->where('category_id', $run->category_id)
-                        ->findOrFail($eventId);
-
-                    $existingCount += $group['occurrences'];
-                } else {
-                    /*
-                     * New canonical incoming event.
-                     */
-                    $data = $preparedEvents[$targetId];
-
-                    $event = Event::firstOrCreate(
-                        [
-                            'deduplication_key' =>
-                                $data['deduplication_key'],
-                        ],
-                        [
-                            'category_id' => $run->category_id,
-                            'title' => $data['title'],
-                            'description' => $data['description'],
-                            'status' => 'draft',
-                            'event_type' => $data['event_type'],
-                            'event_date' => $data['event_date'],
-                            'event_at' => $data['event_at'],
-                            'source_locale' => $locale,
-                        ]
-                    );
-
-                    if ($event->wasRecentlyCreated) {
-                        $createdCount++;
-
-                        $existingCount +=
-                            $group['occurrences'] - 1;
-                    } else {
-                        $existingCount +=
-                            $group['occurrences'];
-                    }
                 }
 
+                $run = DiscoveryRun::query()
+                    ->findOrFail(
+                        $lockedBatch->discovery_run_id
+                    );
+
                 /*
-                 * Attach every supporting article from
-                 * all matching incoming events.
+                 * Only articles assigned to this extraction
+                 * batch may be attached to the event.
                  */
-                $articleIds = $group['article_ids'];
+
+                $allowedArticleIds = $run->sourceArticles()
+                    ->wherePivot(
+                        'event_extraction_batch_id',
+                        $lockedBatch->id
+                    )
+                    ->pluck('source_articles.id')
+                    ->map(fn ($id) => (int) $id)
+                    ->all();
+
+                $allowedArticleIds = array_fill_keys(
+                    $allowedArticleIds,
+                    true
+                );
+
+                $this->validateEvent(
+                    $eventData,
+                    $allowedArticleIds
+                );
+
+                $data = $this->prepareEvent($eventData, $decision);
+
+                /*
+                 * Existing events retain their original
+                 * category, locale and event data.
+                 */
+
+                $result = $this->findOrCreateEvent($run, $data);
+                $event = $result['event'];
+                $created = $result['created'];
+
+                /*
+                 * Attach supporting articles without
+                 * removing previously saved references.
+                 */
 
                 $attached = $event->sourceArticles()
-                    ->syncWithoutDetaching($articleIds);
-
-                $attachedCount += count(
-                    $attached['attached'] ?? []
-                );
+                    ->syncWithoutDetaching(
+                        $data['article_ids']
+                    );
 
                 /*
-                 * Return unique persisted events.
+                 * Link the canonical event to the current
+                 * Discovery Run.
                  */
-                $savedEvents[$event->id] = $event;
+
+                $run->events()->syncWithoutDetaching([
+                    $event->id,
+                ]);
+
+                return [
+                    'event' => $event,
+
+                    'created' => $created,
+
+                    'created_count' =>
+                        $created ? 1 : 0,
+
+                    'existing_count' =>
+                        $created ? 0 : 1,
+
+                    'attached_articles_count' =>
+                        count($attached['attached'] ?? []),
+                ];
+            },
+            3
+        );
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Find or create a canonical event
+    |--------------------------------------------------------------------------
+    */
+
+    private function findOrCreateEvent(
+        DiscoveryRun $run,
+        array $data
+    ): array {
+        $key = $data['deduplication_key'];
+        if ($key !== null) {
+            $candidates = Event::query()->where('deduplication_key', $key)->lockForUpdate()->get();
+            $incoming = $data['identity'];
+            $incoming['event_date'] ??= $data['event_date'];
+            $compatible = $candidates->filter(function (Event $event) use ($incoming) {
+                $existing = $event->metadata['canonical_identity'] ?? [];
+                $existing['event_date'] ??= $event->event_date?->format('Y-m-d');
+                return $this->identitiesCompatible($existing, $incoming);
+            });
+            if ($compatible->count() === 1) {
+                $event = $compatible->first();
+                $metadata = $event->metadata ?? [];
+                $identity = $metadata['canonical_identity'] ?? [];
+                $identity['event_date'] ??= $event->event_date?->format('Y-m-d');
+                foreach (['event_date', 'location'] as $field) {
+                    $identity[$field] ??= $incoming[$field] ?? null;
+                }
+                $metadata['canonical_identity'] = $identity;
+                $event->metadata = $metadata;
+                if ($event->event_date === null && $identity['event_date'] !== null) {
+                    $event->event_date = $identity['event_date'];
+                }
+                if ($event->isDirty()) {
+                    $event->save();
+                }
+                return ['event' => $event, 'created' => false];
             }
+        }
+        $attributes = [
+            'category_id' => $this->categoryResolver->resolve($run, $data),
+            'title' => $data['title'],
+            'description' => $data['description'],
+            'status' => 'draft',
+            'event_type' => $data['event_type'],
+            'event_date' => $data['event_date'] ?? $data['identity']['event_date'],
+            'event_at' => $data['event_at'],
+            'source_locale' => $this->resolveSourceLocale($run),
+            'metadata' => ['canonical_identity' => $data['identity'], 'identity_version' => 2],
+        ];
+        $event = Event::query()->create($attributes + ['deduplication_key' => $key]);
+        return ['event' => $event, 'created' => $event->wasRecentlyCreated];
+    }
 
-            /*
-             * Link both new and existing events
-             * to the current Discovery Run.
-             */
-            $eventIds = array_keys($savedEvents);
+    public function identitiesCompatible(array $existing, array $incoming): bool
+    {
+        foreach (['event_date', 'location'] as $field) {
+            $old = $existing[$field] ?? null;
+            $new = $incoming[$field] ?? null;
+            if ($old !== null && $new !== null && $old !== $new) {
+                return false;
+            }
+        }
+        return true;
+    }
 
-            if ($eventIds !== []) {
-                $run->events()->syncWithoutDetaching(
-                    $eventIds
+    /*
+    |--------------------------------------------------------------------------
+    | Resolve source locale from generation snapshot
+    |--------------------------------------------------------------------------
+    */
+
+    private function resolveSourceLocale(
+        DiscoveryRun $run
+    ): string {
+        if ($run->generation_run_id === null) {
+            throw new RuntimeException(
+                'Discovery Run has no parent Generation Run.'
+            );
+        }
+
+        $generation = GenerationRun::query()
+            ->findOrFail($run->generation_run_id);
+
+        $settings = collect(
+            $generation->source_settings['sources'] ?? []
+        )->firstWhere(
+            'source_id',
+            $run->source_id
+        );
+
+        if (!is_array($settings)) {
+            throw new RuntimeException(
+                'Source settings snapshot is missing.'
+            );
+        }
+
+        $locale = $settings['language'] ?? null;
+
+        if (
+            !is_string($locale)
+            || trim($locale) === ''
+        ) {
+            throw new RuntimeException(
+                'Source locale is missing from generation snapshot.'
+            );
+        }
+
+        return trim($locale);
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Prepare normalized event data
+    |--------------------------------------------------------------------------
+    */
+
+    private function prepareEvent(
+        array $data, array $decision
+    ): array {
+        $title = trim($data['title']);
+
+        $description = trim(
+            $data['description']
+        );
+
+        $eventAt = $data['event_at'] !== null
+            ? CarbonImmutable::parse($data['event_at'])
+                ->utc()
+                ->toIso8601String()
+            : null;
+
+        $eventDate = $data['event_date'];
+
+        $identity = $this->deduplicationKey->normalize($decision['identity']);
+        $key = $this->deduplicationKey->make($identity);
+        if ($key !== ($decision['key'] ?? null)) {
+            throw new RuntimeException('Identity key mismatch.');
+        }
+
+        return [
+            'title' => $title,
+
+            'description' => $description,
+
+            'event_type' => $data['event_type'],
+
+            'event_date' => $eventDate,
+
+            'event_at' => $eventAt,
+
+            'article_ids' => array_values(
+                array_unique($data['article_ids'])
+            ),
+
+            'deduplication_key' => $key,
+            'identity' => $identity,
+        ];
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Validate deduplication decision
+    |--------------------------------------------------------------------------
+    */
+
+    private function validateDecision(
+        array $decision
+    ): void {
+        $type = $decision['decision'] ?? null;
+
+        if ($type === 'uncertain') {
+            throw new RuntimeException(
+                'Uncertain event cannot be persisted.'
+            );
+        }
+
+        if (!in_array(
+            $type,
+            ['new', 'existing'],
+            true
+        )) {
+            throw new InvalidArgumentException(
+                'Invalid event deduplication decision.'
+            );
+        }
+
+        if (!array_key_exists(
+            'event_id',
+            $decision
+        )) {
+            throw new InvalidArgumentException(
+                'Deduplication decision has no event_id field.'
+            );
+        }
+
+        $reason = $decision['reason'] ?? null;
+
+        if (
+            !is_string($reason)
+            || trim($reason) === ''
+        ) {
+            throw new InvalidArgumentException(
+                'Deduplication decision has no explanation.'
+            );
+        }
+
+        $eventId = $decision['event_id'];
+
+        if ($type === 'new') {
+            if ($eventId !== null) {
+                throw new InvalidArgumentException(
+                    'New event must not have a target ID.'
                 );
             }
 
-            return [
-                'events' => array_values($savedEvents),
-                'created_count' => $createdCount,
-                'existing_count' => $existingCount,
-                'attached_articles_count' => $attachedCount,
-            ];
-        });
+            return;
+        }
 
-        Log::info(
-            'Event persistence completed',
-            [
-                'discovery_run_id' => $run->id,
-                'extracted_events_count' =>
-                    count($preparedEvents),
-                'unique_events_count' =>
-                    count($result['events']),
-                'created_count' =>
-                    $result['created_count'],
-                'existing_count' =>
-                    $result['existing_count'],
-                'attached_articles_count' =>
-                    $result['attached_articles_count'],
-                'deduplication_requests_count' =>
-                    $requestsCount,
-                'deduplication_usage' => $usage,
-            ]
-        );
-
-        return [
-            ...$result,
-            'usage' => $usage,
-            'deduplication_requests_count' => $requestsCount,
-        ];
+        if (
+            !is_int($eventId)
+            || $eventId <= 0
+        ) {
+            throw new InvalidArgumentException(
+                'Invalid existing event ID.'
+            );
+        }
     }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Validate event data
+    |--------------------------------------------------------------------------
+    */
 
     private function validateEvent(
         mixed $data,
@@ -456,7 +444,7 @@ class EventPersistenceService
                 || !isset($allowedArticleIds[$articleId])
             ) {
                 throw new RuntimeException(
-                    'Event references an article outside this Discovery Run.'
+                    'Event references an article outside this Extraction Batch.'
                 );
             }
         }
@@ -493,13 +481,7 @@ class EventPersistenceService
                     'event_date does not match event_at local date.'
                 );
             }
-
-            $this->deduplicationKey->make(
-                0,
-                $data['title'],
-                $data['event_at'],
-                $data['event_date']
-            );
         }
+
     }
 }

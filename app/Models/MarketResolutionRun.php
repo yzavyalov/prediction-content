@@ -4,6 +4,7 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class MarketResolutionRun extends Model
 {
@@ -95,6 +96,17 @@ class MarketResolutionRun extends Model
             'callback_next_attempt_at' => 'datetime',
             'callback_sent_at' => 'datetime',
         ];
+    }
+
+    public function geminiBackgroundRequests(): HasMany
+    {
+        return $this->hasMany(
+            GeminiBackgroundRequest::class,
+            'owner_id'
+        )->where(
+            'request_type',
+            GeminiBackgroundRequest::TYPE_RESOLUTION
+        );
     }
 
     public static function activeStatuses(): array

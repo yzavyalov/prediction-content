@@ -8,7 +8,6 @@ use App\Services\Markets\MarketProcessingService;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
-use Throwable;
 
 class ProcessEventMarkets implements ShouldQueue, ShouldBeUnique
 {
@@ -18,25 +17,33 @@ class ProcessEventMarkets implements ShouldQueue, ShouldBeUnique
 
     public int $timeout = 120;
 
+    public int $uniqueFor = 300;
+
     public function __construct(
         public readonly int $marketGenerationRunId
     ) {
+        $this->onQueue('market-generation');
     }
 
     public function uniqueId(): string
     {
-        return 'market-generation-run:' . $this->marketGenerationRunId;
+        return 'market-generation-run:'
+            . $this->marketGenerationRunId;
     }
 
     public function handle(
         MarketProcessingService $processor,
         GenerationRunService $generationRunService,
     ): void {
-        $run = MarketGenerationRun::findOrFail(
-            $this->marketGenerationRunId
-        );
+        $run = MarketGenerationRun::query()
+            ->findOrFail(
+                $this->marketGenerationRunId
+            );
 
-        if ($run->status !== 'pending') {
+        if (!in_array($run->status, [
+            'pending',
+            'running',
+        ], true)) {
             return;
         }
 
@@ -45,8 +52,38 @@ class ProcessEventMarkets implements ShouldQueue, ShouldBeUnique
         } finally {
             $run->refresh();
 
+            if (in_array($run->status, [
+                'pending',
+                'running',
+            ], true)) {
+                PollGeminiMarketGeneration::dispatch(
+                    $run->id
+                )
+                    ->onQueue('market-generation-polling')
+                    ->delay(
+                        now()->addSeconds(
+                            max(
+                                1,
+                                (int) config(
+                                    'services.gemini.background.poll_interval',
+                                    60
+                                )
+                            )
+                        )
+                    );
+            }
+
             $generationRuns = $run->generationRuns()
                 ->get();
+
+            if ($run->generation_run_id !== null) {
+                $generationRuns = $generationRuns
+                    ->merge(
+                        $run->generationRun()
+                            ->get()
+                    )
+                    ->unique('id');
+            }
 
             foreach ($generationRuns as $generationRun) {
                 $generationRunService->syncProgress(

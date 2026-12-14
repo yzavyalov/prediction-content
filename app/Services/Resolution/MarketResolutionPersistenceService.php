@@ -2,6 +2,7 @@
 
 namespace App\Services\Resolution;
 
+use App\Models\GeminiBackgroundRequest;
 use App\Models\MarketResolutionRun;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
@@ -23,7 +24,7 @@ class MarketResolutionPersistenceService
 
                 'attempts' => DB::raw('attempts + 1'),
 
-                'gemini_stage' => 'starting',
+                'gemini_stage' => 'preparing',
                 'gemini_started_at' => now(),
 
                 'started_at' => $run->started_at ?? now(),
@@ -34,81 +35,55 @@ class MarketResolutionPersistenceService
         return $claimed === 1;
     }
 
-    public function markWaiting(
+    public function syncBackgroundRequest(
         MarketResolutionRun $run,
-        array $response,
-        int $pollInterval = 60,
+        GeminiBackgroundRequest $request,
     ): MarketResolutionRun {
-        $interactionId = $response['id'] ?? null;
-
-        if (
-            !is_string($interactionId)
-            || !preg_match(
-                '/^[A-Za-z0-9_-]+$/',
-                $interactionId
-            )
-        ) {
-            throw new RuntimeException(
-                'Invalid Gemini interaction ID.'
-            );
-        }
-
-        return DB::transaction(function () use (
-            $run,
-            $response,
-            $interactionId,
-            $pollInterval
-        ) {
+        return DB::transaction(function () use ($run, $request) {
             $locked = MarketResolutionRun::query()
                 ->lockForUpdate()
                 ->findOrFail($run->id);
 
-            if (
-                $locked->status
-                !== MarketResolutionRun::STATUS_PROCESSING
-            ) {
+            if ($locked->isFinished()) {
                 return $locked;
             }
 
-            $locked->update([
-                'status' => MarketResolutionRun::STATUS_WAITING,
+            if (
+                $request->request_type !== GeminiBackgroundRequest::TYPE_RESOLUTION
+                || (int) $request->owner_id !== (int) $locked->id
+            ) {
+                throw new RuntimeException('Invalid resolution background request.');
+            }
 
-                'gemini_interaction_id' => $interactionId,
-                'gemini_stage' => 'google_search',
+            if ($locked->status === MarketResolutionRun::STATUS_PENDING) {
+                throw new RuntimeException('Resolution must be claimed before synchronization.');
+            }
 
-                'gemini_response' => $response,
-                'gemini_last_checked_at' => null,
+            if ($locked->gemini_interaction_id !== null
+                && $locked->gemini_interaction_id !== $request->interaction_id) {
+                throw new RuntimeException('Resolution interaction ID mismatch.');
+            }
 
-                'next_check_at' => now()->addSeconds(
-                    $pollInterval
-                ),
+            $data = [
+                'gemini_stage' => $request->status,
+                'gemini_last_checked_at' => $request->last_checked_at,
+                'next_check_at' => $request->next_check_at,
+                'error_message' => $request->error_message,
+                'input_tokens' => $request->input_tokens,
+                'output_tokens' => $request->output_tokens,
+            ];
 
-                'error_message' => null,
-            ]);
+            if ($request->hasInteraction()) {
+                $data['status'] = MarketResolutionRun::STATUS_WAITING;
+                $data['gemini_interaction_id'] = $request->interaction_id;
+                $data['gemini_started_at'] = $request->submitted_at
+                    ?? $locked->gemini_started_at;
+            }
+
+            $locked->update($data);
 
             return $locked->refresh();
-        });
-    }
-
-    public function scheduleNextPoll(
-        MarketResolutionRun $run,
-        int $pollInterval = 60,
-    ): void {
-        MarketResolutionRun::query()
-            ->whereKey($run->id)
-            ->where(
-                'status',
-                MarketResolutionRun::STATUS_WAITING
-            )
-            ->update([
-                'gemini_last_checked_at' => now(),
-
-                'next_check_at' => now()->addSeconds(
-                    $pollInterval
-                ),
-
-                'error_message' => null,
-            ]);
+        }, 3);
     }
 
     public function saveResult(
@@ -303,43 +278,4 @@ class MarketResolutionPersistenceService
         });
     }
 
-    public function markSubmissionUncertain(
-        MarketResolutionRun $run,
-        string $message,
-    ): void {
-        MarketResolutionRun::query()
-            ->whereKey($run->id)
-            ->where(
-                'status',
-                MarketResolutionRun::STATUS_PROCESSING
-            )
-            ->whereNull('gemini_interaction_id')
-            ->update([
-                'gemini_stage' => 'submission_uncertain',
-                'error_message' => $message,
-                'next_check_at' => null,
-            ]);
-    }
-
-    public function savePollingError(
-        MarketResolutionRun $run,
-        string $message,
-        int $retryAfter = 60,
-    ): void {
-        MarketResolutionRun::query()
-            ->whereKey($run->id)
-            ->where(
-                'status',
-                MarketResolutionRun::STATUS_WAITING
-            )
-            ->update([
-                'error_message' => $message,
-
-                'gemini_last_checked_at' => now(),
-
-                'next_check_at' => now()->addSeconds(
-                    $retryAfter
-                ),
-            ]);
-    }
 }

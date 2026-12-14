@@ -1,0 +1,8 @@
+[Unit]
+Description=Prediction Content scheduler
+After=network.target mariadb.service
+[Service]
+Type=oneshot
+User=userhost1
+WorkingDirectory=/home/userhost1/web/content.wrangle.win/public_html
+ExecStart=/usr/bin/php8.4 artisan schedule:run

@@ -16,45 +16,7 @@ Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
 
-/*
-|--------------------------------------------------------------------------
-| Market Generation Recovery
-|--------------------------------------------------------------------------
-*/
-
-Schedule::call(function () {
-    MarketGenerationRun::query()
-        ->where('status', 'running')
-        ->whereIn('gemini_stage', [
-            'url_context',
-            'google_search',
-        ])
-        ->whereNotNull('gemini_interaction_id')
-        ->where(function ($query) {
-            $query
-                ->whereNull('gemini_last_checked_at')
-                ->orWhere(
-                    'gemini_last_checked_at',
-                    '<=',
-                    now()->subMinutes(3)
-                );
-        })
-        ->orderBy('id')
-        ->chunkById(100, function ($runs) {
-            foreach ($runs as $run) {
-                PollGeminiMarketGeneration::dispatch($run->id);
-            }
-        });
-})
-    ->everyMinute()
-    ->name('recover-gemini-market-generations')
-    ->withoutOverlapping();
-
-/*
-|--------------------------------------------------------------------------
-| Market Resolution Recovery
-|--------------------------------------------------------------------------
-*/
+Schedule::call(fn () => app(\App\Services\Generation\PipelineRecoveryService::class)->recover())->everyMinute()->name('pipeline-recovery')->withoutOverlapping(10);
 
 Schedule::call(function () {
 
@@ -138,141 +100,6 @@ Schedule::call(function () {
 
         return false;
     };
-
-    /*
-    |--------------------------------------------------------------------------
-    | Recover pending resolution requests
-    |--------------------------------------------------------------------------
-    */
-
-    MarketResolutionRun::query()
-        ->pending()
-        ->whereNull('gemini_interaction_id')
-        ->where('created_at', '<=', $recoveryBefore)
-        ->chunkById(100, function ($runs) use ($jobExists) {
-            foreach ($runs as $run) {
-                if ($jobExists(
-                    'resolution',
-                    ProcessMarketResolution::class,
-                    $run->id
-                )) {
-                    continue;
-                }
-
-                ProcessMarketResolution::dispatch($run->id);
-            }
-        });
-
-    /*
-    |--------------------------------------------------------------------------
-    | Recover interrupted Gemini submissions
-    |--------------------------------------------------------------------------
-    |
-    | Never submit another paid request automatically
-    | when the original submission result is uncertain.
-    |
-    */
-
-    MarketResolutionRun::query()
-        ->where(
-            'status',
-            MarketResolutionRun::STATUS_PROCESSING
-        )
-        ->whereNull('gemini_interaction_id')
-        ->where('updated_at', '<=', $staleBefore)
-        ->chunkById(100, function ($runs) use (
-            $staleBefore,
-            $now
-        ) {
-            foreach ($runs as $run) {
-                $updated = MarketResolutionRun::query()
-                    ->whereKey($run->id)
-                    ->where(
-                        'status',
-                        MarketResolutionRun::STATUS_PROCESSING
-                    )
-                    ->whereNull('gemini_interaction_id')
-                    ->where(
-                        'updated_at',
-                        '<=',
-                        $staleBefore
-                    )
-                    ->update([
-                        'status' =>
-                            MarketResolutionRun::STATUS_FAILED,
-
-                        'gemini_stage' => 'failed',
-
-                        'winning_outcome_id' => null,
-                        'sources' => '[]',
-
-                        'error_message' =>
-                            'Gemini submission interrupted or uncertain. '
-                            . 'Automatic resubmission was prevented. '
-                            . ($run->error_message ?? ''),
-
-                        'next_check_at' => null,
-                        'finished_at' => $now,
-
-                        'callback_status' =>
-                            MarketResolutionRun::CALLBACK_PENDING,
-
-                        'callback_next_attempt_at' => $now,
-                    ]);
-
-                if ($updated === 1) {
-                    Log::warning(
-                        'Interrupted market resolution recovered',
-                        [
-                            'market_resolution_run_id' => $run->id,
-                            'remote_market_id' =>
-                                $run->remote_market_id,
-                        ]
-                    );
-                }
-            }
-        });
-
-    /*
-    |--------------------------------------------------------------------------
-    | Recover missing Gemini polling jobs
-    |--------------------------------------------------------------------------
-    */
-
-    MarketResolutionRun::query()
-        ->dueForPolling()
-        ->where(function ($query) use ($recoveryBefore) {
-            $query
-                ->where(
-                    'next_check_at',
-                    '<=',
-                    $recoveryBefore
-                )
-                ->orWhere(function ($query) use (
-                    $recoveryBefore
-                ) {
-                    $query
-                        ->whereNull('next_check_at')
-                        ->where(
-                            'updated_at',
-                            '<=',
-                            $recoveryBefore
-                        );
-                });
-        })
-        ->chunkById(100, function ($runs) use ($jobExists) {
-            foreach ($runs as $run) {
-                if ($jobExists(
-                    'resolution-polling',
-                    CheckMarketResolution::class,
-                    $run->id
-                )) {
-                    continue;
-                }
-
-                CheckMarketResolution::dispatch($run->id);
-            }
-        });
 
     /*
     |--------------------------------------------------------------------------
@@ -426,3 +253,42 @@ Schedule::call(function () {
     ->everyMinute()
     ->name('recover-market-resolutions')
     ->withoutOverlapping(10);
+
+// Maintenance only: stop all workers and scheduler before applying.
+Artisan::command('pipeline:reset-dedup-queue {--apply} {--offline}', function () {
+    $db = DB::connection(config('queue.connections.database.connection'));
+    $table = config('queue.connections.database.table', 'jobs');
+    $queues = ['event-deduplication', 'event-deduplication-polling'];
+    $classes = [\App\Jobs\ProcessEventDeduplicationBatch::class, \App\Jobs\PollEventDeduplicationBatch::class];
+    $apply = (bool) $this->option('apply');
+    if ($apply && !$this->option('offline')) {
+        $this->error('Stop ALL workers and scheduler, then explicitly pass --offline.');
+        return 1;
+    }
+    return $db->transaction(function () use ($db, $table, $queues, $classes, $apply) {
+        $query = $db->table($table)->whereIn('queue', $queues)->orderBy('id');
+        $rows = ($apply ? $query->lockForUpdate() : $query)->get();
+        foreach ($rows as $row) {
+            $data = json_decode($row->payload, true)['data'] ?? [];
+            if (!in_array($data['commandName'] ?? null, $classes, true)) {
+                $this->error('Unexpected job class; no rows deleted.');
+                return 1;
+            }
+        }
+        $this->info('Deduplication queue rows: ' . $rows->count());
+        $this->info('Reserved rows: ' . $rows->whereNotNull('reserved_at')->count());
+        if (!$apply || $rows->isEmpty()) return 0;
+        $path = storage_path('app/private/dedup-queue-backup-' . now()->format('Ymd-His') . '-' . \Illuminate\Support\Str::uuid() . '.json');
+        \Illuminate\Support\Facades\File::ensureDirectoryExists(dirname($path));
+        $json = json_encode($rows->all(), JSON_THROW_ON_ERROR);
+        if (file_put_contents($path, $json, LOCK_EX) !== strlen($json)) {
+            throw new \RuntimeException('Queue backup failed; nothing deleted.');
+        }
+        $deleted = 0;
+        foreach ($rows->pluck('id')->chunk(500) as $ids) {
+            $deleted += $db->table($table)->whereIn('queue', $queues)->whereIn('id', $ids->all())->delete();
+        }
+        $this->info('Deleted queue rows: ' . $deleted . '. Backup: ' . basename($path));
+        return 0;
+    });
+})->purpose('Offline reset of reconstructible deduplication jobs only');

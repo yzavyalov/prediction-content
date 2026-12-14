@@ -3,164 +3,184 @@
 namespace App\Services\Events;
 
 use App\Models\DiscoveryRun;
-use App\Services\AI\GeminiService;
+use App\Models\EventExtractionBatch;
+use App\Models\GeminiBackgroundRequest;
+use App\Models\GenerationRun;
+use App\Services\AI\GeminiBackgroundCoordinator;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Collection;
-use InvalidArgumentException;
 use JsonException;
 use RuntimeException;
 
 class EventExtractionService
 {
     public function __construct(
-        private readonly GeminiService $gemini,
-        private readonly EventProcessingCheckpointService $checkpoints,
+        private readonly GeminiBackgroundCoordinator $coordinator,
     ) {
     }
 
 
-    public function extract(DiscoveryRun $run): array
+    private const STAGE_EXTRACTION = 'extraction';
+
+    public function prepareBackgroundInput(EventExtractionBatch $batch): array
     {
-        if ($run->status !== 'completed') {
-            throw new InvalidArgumentException(
-                'Events can only be extracted from a completed Discovery Run.'
-            );
+        $run = $batch->discoveryRun()->firstOrFail();
+        $generation = GenerationRun::query()->findOrFail($run->generation_run_id);
+        $settings = collect($generation->source_settings['sources'] ?? [])
+            ->firstWhere('source_id', $run->source_id);
+
+        if (!is_array($settings)
+            || !is_string($settings['language'] ?? null)
+            || trim($settings['language']) === '') {
+            throw new RuntimeException('Missing source settings snapshot.');
         }
 
-        $articles = $run->sourceArticles()
-            ->orderBy('source_articles.id')
-            ->get();
-
-        if ($articles->isEmpty()) {
-            return [
-                'events' => [],
-                'usage' => [],
-                'articles_count' => 0,
-            ];
+        $articles = $batch->sourceArticles()->orderBy('source_articles.id')->get();
+        if ($articles->isEmpty() || $articles->count() !== $batch->articles_count) {
+            throw new RuntimeException('Extraction batch membership mismatch.');
         }
 
         $referenceTime = CarbonImmutable::parse($run->window_to)->utc();
         $model = (string) config('services.gemini.models.extraction');
-        $batchSize = 50;
-
-        $batches = $articles->chunk($batchSize);
-
-        $totalBatches = $batches->count();
-
-        $allEvents = [];
-
-        $totalUsage = [
-            'total_input_tokens' => 0,
-            'total_output_tokens' => 0,
-            'total_tokens' => 0,
-        ];
-
-        foreach ($batches as $index => $batch) {
-            $batchNumber = $index + 1;
-
-            \Illuminate\Support\Facades\Log::info(
-                'Event extraction batch started',
-                [
-                    'discovery_run_id' => $run->id,
-                    'batch' => $batchNumber,
-                    'total_batches' => $totalBatches,
-                    'articles_count' => $batch->count(),
-                ]
-            );
-
-            $prompt = $this->buildPrompt($run, $batch, $referenceTime);
-            $key = $this->checkpoints->makeKey($model, $prompt);
-            $checkpoint = $this->checkpoints->load(
-                $run->id, 'extraction', $key
-            );
-
-            $restored = is_array($checkpoint['response'] ?? null);
-
-            if ($restored) {
-                $response = $checkpoint['response'];
-            } else {
-                $response = $this->gemini->generateText(
-                    model: $model,
-                    prompt: $prompt,
-                );
-            }
-
-            $batchEvents = $this->parseResponse(
-                $response, $batch, $referenceTime
-            );
-
-            if (!$restored) {
-                $this->checkpoints->save(
-                    $run->id, 'extraction', $key,
-                    ['response' => $response]
-                );
-            }
-
-            foreach ($batchEvents as $event) {
-                $allEvents[] = $event;
-            }
-
-            $usage = $response['usage'] ?? [];
-
-            $inputTokens = (int) (
-                $usage['total_input_tokens'] ?? 0
-            );
-
-            $outputTokens = (int) (
-                $usage['total_output_tokens'] ?? 0
-            );
-
-            $totalTokens = (int) (
-                $usage['total_tokens']
-                ?? ($inputTokens + $outputTokens)
-            );
-
-            $totalUsage['total_input_tokens'] += $inputTokens;
-            $totalUsage['total_output_tokens'] += $outputTokens;
-            $totalUsage['total_tokens'] += $totalTokens;
-
-            \Illuminate\Support\Facades\Log::info(
-                'Event extraction batch completed',
-                [
-                    'discovery_run_id' => $run->id,
-                    'batch' => $batchNumber,
-                    'total_batches' => $totalBatches,
-                    'articles_count' => $batch->count(),
-                    'events_count' => count($batchEvents),
-                    'restored_from_checkpoint' => $restored,
-                    'total_events_count' => count($allEvents),
-                    'input_tokens' => $inputTokens,
-                    'output_tokens' => $outputTokens,
-                    'total_tokens' => $totalTokens,
-                ]
-            );
+        if (trim($model) === '') {
+            throw new RuntimeException('Extraction model is not configured.');
         }
 
-        \Illuminate\Support\Facades\Log::info(
-            'Event extraction completed',
-            [
-                'discovery_run_id' => $run->id,
-                'articles_count' => $articles->count(),
-                'batches_count' => $totalBatches,
-                'extracted_events_count' => count($allEvents),
-                'usage' => $totalUsage,
-            ]
-        );
+        $context = [
+            'batch_id' => $batch->id,
+            'discovery_run_id' => $run->id,
+            'source_id' => $run->source_id,
+            'source_locale' => $settings['language'],
+            'countries' => $settings['countries'] ?? [],
+            'country_groups' => $settings['country_groups'] ?? [],
+            'current_datetime_utc' => $referenceTime->toIso8601String(),
+            'article_ids' => $articles->pluck('id')->map(fn ($id) => (int) $id)->all(),
+        ];
 
         return [
-            'events' => $allEvents,
-            'usage' => $totalUsage,
-            'articles_count' => $articles->count(),
+            'model' => $model,
+            'prompt' => $this->buildPrompt($articles, $referenceTime, $settings),
+            'context' => $context,
         ];
     }
 
+    public function findBackgroundRequest(EventExtractionBatch $batch): ?GeminiBackgroundRequest
+    {
+        return GeminiBackgroundRequest::query()->where('request_key',
+            $this->coordinator->makeRequestKey(
+                requestType: GeminiBackgroundRequest::TYPE_EXTRACTION,
+                ownerId: $batch->id,
+                stage: self::STAGE_EXTRACTION,
+            )
+        )->first();
+    }
+
+    public function registerBackgroundRequest(EventExtractionBatch $batch): GeminiBackgroundRequest
+    {
+        $existing = $this->findBackgroundRequest($batch);
+        if ($existing !== null) {
+            return $existing;
+        }
+        if (!$this->canSubmit($batch->id)) {
+            throw new RuntimeException('Extraction batch cannot be submitted.');
+        }
+        $input = $this->prepareBackgroundInput($batch);
+
+        return $this->coordinator->register(
+            requestType: GeminiBackgroundRequest::TYPE_EXTRACTION,
+            ownerId: $batch->id,
+            stage: self::STAGE_EXTRACTION,
+            model: $input['model'],
+            prompt: $input['prompt'],
+            googleSearch: false,
+            urlContext: false,
+            context: $input['context'],
+        );
+    }
+
+    public function advanceBackgroundRequest(EventExtractionBatch $batch, GeminiBackgroundRequest $request): GeminiBackgroundRequest
+    {
+        $request->refresh();
+        $this->ensureOwnership($batch, $request);
+
+        return match ($request->status) {
+            GeminiBackgroundRequest::STATUS_PENDING,
+            GeminiBackgroundRequest::STATUS_RESERVED => $this->coordinator->submit(
+                $request->id, fn () => $this->canSubmit($batch->id, true)
+            ),
+            GeminiBackgroundRequest::STATUS_SUBMITTING,
+            GeminiBackgroundRequest::STATUS_UNCERTAIN => $this->coordinator->recover($request->id),
+            GeminiBackgroundRequest::STATUS_RUNNING => $this->coordinator->poll($request->id),
+            default => $request,
+        };
+    }
+
+    public function getCompletedResponse(EventExtractionBatch $batch, GeminiBackgroundRequest $request): array
+    {
+        $this->ensureOwnership($batch, $request);
+        return $this->coordinator->getResult($request->id)
+            ?? throw new RuntimeException('Missing completed extraction response.');
+    }
+
+    public function extractResult(EventExtractionBatch $batch, GeminiBackgroundRequest $request): array
+    {
+        $response = $this->getCompletedResponse($batch, $request);
+        $context = $this->coordinator->getInput($request->id)['context'] ?? [];
+        if (($context['batch_id'] ?? null) !== $batch->id
+            || ($context['discovery_run_id'] ?? null) !== $batch->discovery_run_id
+            || empty($context['article_ids'])
+            || !is_string($context['current_datetime_utc'] ?? null)) {
+            throw new RuntimeException('Invalid extraction checkpoint context.');
+        }
+        $articles = collect($context['article_ids'])->map(fn ($id) => ['id' => $id]);
+        return $this->parseResponse($response, $articles,
+            CarbonImmutable::parse($context['current_datetime_utc'])->utc()
+        );
+    }
+
+    public function extractUsage(array $response): array
+    {
+        $usage = $response['usage'] ?? [];
+        $input = max(0, (int) ($usage['total_input_tokens'] ?? 0));
+        $output = max(0, (int) ($usage['total_output_tokens'] ?? 0));
+        return [
+            'input_tokens' => $input,
+            'output_tokens' => $output,
+            'total_tokens' => max($input + $output, (int) ($usage['total_tokens'] ?? 0)),
+        ];
+    }
+
+    private function ensureOwnership(EventExtractionBatch $batch, GeminiBackgroundRequest $request): void
+    {
+        if ($request->request_type !== GeminiBackgroundRequest::TYPE_EXTRACTION
+            || (int) $request->owner_id !== (int) $batch->id
+            || $request->stage !== self::STAGE_EXTRACTION
+            || $this->findBackgroundRequest($batch)?->id !== $request->id) {
+            throw new RuntimeException('Extraction request ownership mismatch.');
+        }
+    }
+
+    private function canSubmit(int $batchId, bool $lock = false): bool
+    {
+        $query = EventExtractionBatch::query()->whereKey($batchId);
+        $batch = ($lock ? $query->lockForUpdate() : $query)->first();
+        if (!$batch || !$batch->isActive()) {
+            return false;
+        }
+        $run = $batch->discoveryRun()->first();
+        if (!$run || !in_array($run->status, ['pending', 'running', 'completed', 'failed'], true)) {
+            return false;
+        }
+        $query = GenerationRun::query()->whereKey($run->generation_run_id);
+        $generation = ($lock ? $query->lockForUpdate() : $query)->first();
+        return $generation !== null && in_array($generation->status, ['pending', 'running'], true);
+    }
 
     private function buildPrompt(
-        DiscoveryRun $run,
         Collection $articles,
         CarbonImmutable $referenceTime,
+        array $settings,
     ): string {
-        $geo = $run->resolveGeo();
 
         $articleData = $articles->map(function ($article) {
             $data = [
@@ -182,9 +202,9 @@ class EventExtractionService
         })->values()->all();
 
         $context = [
-            'category' => $run->category->name,
-            'geo' => $geo->name,
-            'source_locale' => $run->source->language->code,
+            'countries' => $settings['countries'] ?? [],
+            'country_groups' => $settings['country_groups'] ?? [],
+            'source_locale' => $settings['language'],
             'current_datetime_utc' => $referenceTime->toIso8601String(),
             'articles' => $articleData,
         ];

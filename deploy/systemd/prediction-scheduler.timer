@@ -1,0 +1,8 @@
+[Unit]
+Description=Prediction Content scheduler every minute
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+Unit=prediction-scheduler.service
+[Install]
+WantedBy=timers.target

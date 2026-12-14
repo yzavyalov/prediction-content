@@ -2,11 +2,7 @@
 
 namespace App\Services\Discovery;
 
-use App\Models\Category;
-use App\Models\Country;
-use App\Models\CountryGroup;
 use App\Models\Source;
-use App\Services\AI\GeminiService;
 use Carbon\CarbonInterface;
 use Carbon\CarbonImmutable;
 use DOMDocument;
@@ -40,26 +36,49 @@ class SourceDiscoveryService
     private const MAX_DEPTH = 5;
     private const MAX_BODY_BYTES = 5_000_000;
 
+    private string $sourceLanguage = '';
+    private array $languageRejectedUrls = [];
+
     private CarbonImmutable $windowFrom;
     private CarbonImmutable $windowTo;
 
     public function __construct(
-        private readonly GeminiService $gemini,
         private readonly SourceCrawledUrlService $crawledUrls,
     ) {
     }
 
+    /** Read-only entry point probe. No crawl checkpoint or article writes. */
+    public function probeEntryPoint(Source $source, string $url, ?string $type = null): array
+    {
+        $this->initializeLanguage($source);
+        $domain = SourceUrlScope::domain((string) $source->domain);
+        if (in_array($type, ['rss', 'atom'], true)) {
+            $domain = SourceUrlScope::feedDomain($domain, $url) ?? $domain;
+        }
+        if (!$this->allowedUrl($url, $domain)) {
+            return ['status' => 0, 'reason' => 'invalid_url', 'url' => $url, 'redirects' => 0];
+        }
+
+        $state = ['robots' => [], 'probe' => true];
+        $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+        $this->loadRobots($host, $domain, $state);
+        return $this->fetch($url, $domain, $state);
+    }
+
     public function discover(
         Source $source,
-        Category $category,
-        Country|CountryGroup $geo,
         CarbonInterface $from,
         CarbonInterface $to,
         ?callable $onArticle = null,
+        array $strategies = [],
+        ?string $crawlIdentity = null,
+        bool $universal = true,
+        ?callable $shouldContinue = null,
     ): array {
         if ($from->greaterThanOrEqualTo($to)) {
             throw new RuntimeException('Invalid discovery time window.');
         }
+        $this->initializeLanguage($source);
         $this->windowFrom = CarbonImmutable::instance($from);
         $this->windowTo = CarbonImmutable::instance($to);
 
@@ -70,7 +89,7 @@ class SourceDiscoveryService
             throw new RuntimeException('Invalid source domain.');
         }
 
-        $key = 'discovery:crawl:v10:' . $source->id
+        $key = 'discovery:crawl:v16-url-language:' . ($crawlIdentity ?? 'legacy') . ':' . $source->id
             . ':' . $this->windowFrom->getTimestamp()
             . ':' . $this->windowTo->getTimestamp();
         $state = Cache::store('file')->get($key);
@@ -81,6 +100,17 @@ class SourceDiscoveryService
         }
 
         $state['robots'] ??= [];
+        $state['terminal_urls'] ??= [];
+        $state['source_id'] = $source->id;
+        $state['negative_checks'] = [];
+        $state['listings'] ??= [];
+        $state['strategy_roots'] ??= [];
+        $state['external_feed_roots'] ??= [];
+        $state['strategy_results'] ??= [];
+        $state['listing_roots'] ??= [];
+        $state['listing_fingerprints'] ??= [];
+        $state['listing_diagnostics'] ??= [];
+        $state['attempts'] ??= [];
         $state['retry'] ??= [];
         $state['cooldown_until'] ??= 0;
         $state['request_interval_us'] ??= self::MIN_REQUEST_INTERVAL_US;
@@ -115,25 +145,17 @@ class SourceDiscoveryService
             }
         }
 
-        // Seed only once per crawl. Otherwise a completed batch can be
-        // repopulated endlessly by the same RSS and sitemap entry points.
+        // Start from the configured edition, not guessed host aliases or feeds.
         if ($isNewCrawl) {
-            $hosts = [$domain, 'www.' . $domain];
-            foreach ($hosts as $host) {
-                $this->loadRobots($host, $domain, $state);
-                foreach (['/', '/rss', '/feed', '/rss.xml', '/feed.xml', '/sitemap.xml', '/sitemap_index.xml'] as $path) {
-                    $this->enqueue(
-                        $state,
-                        'https://' . $host . $path,
-                        $domain,
-                        0,
-                        $path === '/' ? 1 : 0,
-                        true
-                    );
-                }
+            $state['source_root'] = $universal ? $this->normalizeUrl((string) $source->base_url) : null;
+            $state['source_root_readable'] = false;
+            $state['fallback_seeded'] = !$universal;
+            if ($universal && $state['source_root']) {
+                $this->enqueue($state, $state['source_root'], $domain, 0, -20, true);
+            } elseif (!$universal) {
+                $this->seedStrategies($state, $domain, $strategies);
             }
         }
-
         $articles = [];
         $found = 0;
         $requests = 0;
@@ -141,6 +163,7 @@ class SourceDiscoveryService
         $stats = ['rss' => 0, 'sitemap' => 0, 'html' => 0, 'redirects' => 0,
             'blocked_robots' => 0, 'http_403' => 0, 'http_404' => 0, 'http_429' => 0,
             'other_errors' => 0, 'enqueued' => 0, 'skipped_duplicate' => 0];
+        foreach (['article_candidates', 'article_saved', 'article_missing_date', 'article_invalid_date', 'article_missing_title', 'article_missing_content', 'article_outside_window', 'article_invalid_url', 'article_rejected', 'listing_pages'] as $counter) $stats[$counter] = 0;
         $seenThisRun = [];
         $emitted = [];
         $started = microtime(true);
@@ -152,6 +175,7 @@ class SourceDiscoveryService
             && $requests < self::MAX_REQUESTS_PER_RUN
             && microtime(true) - $started < self::WORK_SECONDS
         ) {
+            if ($shouldContinue && !$shouldContinue()) break;
             // A 429 applies to the source, not just the rejected URL.
             if ((int) $state['cooldown_until'] > time()) {
                 break;
@@ -162,9 +186,14 @@ class SourceDiscoveryService
             $url = $item['url'];
             $depth = $item['depth'];
 
+            $entryDomain = $this->entryDomain($state, $url, $domain);
+            if (isset($state['terminal_urls'][$url])) {
+                $stats['skipped_duplicate']++;
+                continue;
+            }
             if (
                 isset($seenThisRun[$url])
-                || !$this->allowedUrl($url, $domain)
+                || !$this->allowedUrl($url, $entryDomain)
                 || $this->isExpiredDatedSitemap($url) || $this->isNonContentUrl($url)
             ) {
                 $stats['skipped_duplicate']++;
@@ -175,6 +204,7 @@ class SourceDiscoveryService
             $host = strtolower((string) parse_url($url, PHP_URL_HOST));
             if (!$this->robotsAllowed($url, $state['robots'][$host]['rules'] ?? [])) {
                 $stats['blocked_robots']++;
+                foreach ($state['strategy_roots'][$url] ?? [] as $id) $state['strategy_results'][$id] = false;
                 $deferredInRow = 0;
                 continue;
             }
@@ -202,7 +232,9 @@ class SourceDiscoveryService
             // Only previously processed article pages can be skipped permanently.
             // Indexes, pagination, RSS and sitemaps must remain refreshable.
             if (
-                $this->isPermanentArticleUrl($url)
+                $url !== ($state['source_root'] ?? null)
+                && $this->isPermanentArticleUrl($url)
+                && !isset($state['listings'][$url])
                 && $this->crawledUrls->isProcessed((int) $source->id, $url)
             ) {
                 $stats['skipped_duplicate']++;
@@ -211,9 +243,27 @@ class SourceDiscoveryService
             }
 
             $seenThisRun[$url] = true;
-            $result = $this->fetch($url, $domain, $state);
+            if ($entryDomain !== $domain && !isset($state['robots'][$host])) {
+                $probe = $state['probe'] ?? false;
+                $state['probe'] = true;
+                $this->loadRobots($host, $entryDomain, $state);
+                $state['probe'] = $probe;
+            }
+            $isSourceRoot = $url === ($state['source_root'] ?? null);
+            if ($isSourceRoot) {
+                // Robots rules apply, but its sitemap hints are fallback seeds.
+                $state['suppress_robots_sitemaps'] = true;
+            }
+            $result = $this->fetch($url, $entryDomain, $state);
+            unset($state['suppress_robots_sitemaps']);
             $requests++;
 
+            if (($result['reason'] ?? '') === 'language_mismatch') {
+                $state['terminal_urls'][$url] = true;
+                unset($state['retry'][$url]);
+                foreach ($state['strategy_roots'][$url] ?? [] as $id) $state['strategy_results'][$id] = false;
+                continue;
+            }
             if (!isset($result['body'])) {
                 $failed++;
                 $status = (int) ($result['status'] ?? 0);
@@ -224,11 +274,17 @@ class SourceDiscoveryService
                     default => 'other_errors',
                 };
                 $stats[$bucket]++;
+                $state['attempts'][$url] = ($state['attempts'][$url] ?? 0)+1;
+                if (in_array($status,[403,404,410,413],true)) foreach ($state['strategy_roots'][$url] ?? [] as $id) $state['strategy_results'][$id] = false;
 
                 // Permanent responses are skipped; temporary failures
                 // remain queued until their retry timestamp is reached.
-                if (in_array($status, [403, 404, 410, 413], true)) {
+                if (in_array($status, [403, 404, 410, 413], true) || ($status !== 429 && $state['attempts'][$url] >= 3)) {
                     unset($state['retry'][$url]);
+                    $state['terminal_urls'][$url] = true;
+                    if (in_array($status, [404, 410], true)) {
+                        Cache::store('file')->put($this->negativeKey($state, $url), true, 604800);
+                    }
                 } else {
                     if ($status === 429) {
                         $state['http_429_streak'] = (int) $state['http_429_streak'] + 1;
@@ -265,6 +321,7 @@ class SourceDiscoveryService
                 if ($consecutiveFailures >= self::MAX_CONSECUTIVE_FAILURES) {
                     break;
                 }
+                usleep((int)$state['request_interval_us']);
                 continue;
             }
 
@@ -284,17 +341,26 @@ class SourceDiscoveryService
             $discovered = [];
             $body = $result['body'];
             $effectiveUrl = $result['url'];
-            if ($this->isXml($result['type'], $body)) {
+            if ($entryDomain !== $domain && !$this->isXml($result['type'], $body)) {
+                foreach ($state['strategy_roots'][$url] ?? [] as $id) $state['strategy_results'][$id] = false;
+            } elseif ($this->isXml($result['type'], $body)) {
                 $kind = $this->processXml($body, $domain, $state, $discovered, $effectiveUrl, $depth);
+                if ($isSourceRoot && $kind !== null) $state['source_root_readable'] = true;
                 if ($kind !== null) {
                     $stats[$kind]++;
+                    foreach ($state['strategy_roots'][$url] ?? [] as $id) $state['strategy_results'][$id] = true;
                 }
             } elseif (
                 str_contains($result['type'], 'html')
                 || preg_match('~^\s*(?:<!doctype\s+html|<html\b)~i', $body)
             ) {
                 $stats['html']++;
-                $this->processHtml($body, $effectiveUrl, $domain, $state, $discovered, $depth);
+                if (isset($state['listings'][$url])) {
+                    $this->processListing($body, $effectiveUrl, $domain, $state, $state['listings'][$url], $url);
+                } else {
+                    $readable = $this->processHtml($body, $effectiveUrl, $domain, $state, $discovered, $depth, $isSourceRoot, $stats);
+                    if ($isSourceRoot) $state['source_root_readable'] = $readable;
+                }
             }
 
             $isHtmlResponse = !$this->isXml($result['type'], $body)
@@ -305,12 +371,13 @@ class SourceDiscoveryService
             $processedArticlePage = false;
 
             foreach ($discovered as $article) {
-                if (isset($emitted[$article['url']])) {
+                if (isset($emitted[$article['url']]) && ($emitted[$article['url']] || empty($article['content']))) {
                     continue;
                 }
-                $emitted[$article['url']] = true;
+                $emitted[$article['url']] = !empty($article['content']);
                 if ($onArticle !== null) {
                     $accepted = $onArticle($article);
+                    if ($isHtmlResponse) $stats[$accepted !== false ? 'article_saved' : 'article_rejected']++;
                 } else {
                     $articles[] = $article;
                     $accepted = true;
@@ -319,7 +386,7 @@ class SourceDiscoveryService
 
                 // Do not mark RSS/sitemap metadata as a fetched article page.
                 // A callback returning false means the article was rejected.
-                if ($isHtmlResponse && $accepted !== false) {
+                if ($isHtmlResponse && $accepted !== false && !empty($article['content'])) {
                     $processedArticlePage = true;
                 }
             }
@@ -327,11 +394,13 @@ class SourceDiscoveryService
             // Save only successfully handled HTML article pages, never indexes,
             // pagination or failed HTTP requests. A DB failure prevents marking
             // the file-cache visit, so the URL can be retried.
-            if ($processedArticlePage && $this->isPermanentArticleUrl($url)
+            if ($processedArticlePage && !isset($state['listings'][$url]) && $this->isPermanentArticleUrl($url)
                 && $this->isPermanentArticleUrl($effectiveUrl)) {
                 $this->crawledUrls->markProcessedBatch((int) $source->id, [$url, $effectiveUrl]);
             }
 
+            $state['terminal_urls'][$url] = true;
+            $state['terminal_urls'][$effectiveUrl] = true;
             $state['visited'][$url] = time();
             $state['visited'][$effectiveUrl] = time();
             $state['visited'] = array_slice($state['visited'], -self::MAX_VISITED_URLS, null, true);
@@ -343,6 +412,19 @@ class SourceDiscoveryService
             }
         }
 
+        if ($universal && $state['queue'] === [] && !$state['source_root_readable'] && !$state['fallback_seeded']) {
+            $state['fallback_seeded'] = true;
+            foreach ([$domain, 'www.' . $domain] as $host) {
+                $this->loadRobots($host, $domain, $state);
+                foreach (['/rss', '/feed', '/rss.xml', '/feed.xml', '/sitemap.xml', '/sitemap_index.xml'] as $path) {
+                    $this->enqueue($state, 'https://' . $host . $path, $domain, 0, 0, true);
+                }
+            }
+            foreach ($state['robots'] as $robots) {
+                foreach ($robots['sitemaps'] ?? [] as $sitemap) $this->enqueue($state, $sitemap, $domain, 0, 0);
+            }
+            $this->seedStrategies($state, $domain, $strategies);
+        }
         unset($state['queued_index']);
         $state['crawl_complete'] = $state['queue'] === [];
         $nextAttemptAt = null;
@@ -363,20 +445,154 @@ class SourceDiscoveryService
             }
         }
         Cache::store('file')->put($key, $state, self::CACHE_TTL);
-        // Discovery never invokes Gemini. Keep the legacy method for compatibility,
-        // but only the separate generation pipeline may call Gemini explicitly.
+        // Discovery never invokes Gemini.
         $http200 = ['html' => $stats['html'] > 0, 'rss' => $stats['rss'] > 0, 'sitemap' => $stats['sitemap'] > 0];
+        $stats['language_mismatch'] = count($this->languageRejectedUrls);
         $raw = array_merge($stats, [
             'requests' => $requests, 'articles' => $found, 'failed_requests' => $failed,
             'remaining_urls' => count($state['queue']), 'crawl_complete' => $state['queue'] === [],
             'next_attempt_at' => $nextAttemptAt, 'cooldown_until' => (int) $state['cooldown_until'],
             'http_200' => $http200, 'http_429_streak' => (int) $state['http_429_streak'],
-            'gemini_fallback' => false,
+            'gemini_fallback' => !$universal,
+            'source_root_readable' => $state['source_root_readable'],
+            'source_root_links' => $state['source_root_links'] ?? null,
+            'source_root_main_links' => $state['source_root_main_links'] ?? null,
+            'fallback_seeded' => $state['fallback_seeded'],
+            'strategy_results' => $state['strategy_results'],
+            'listing_diagnostics' => $state['listing_diagnostics'],
             'window_from' => $this->windowFrom->toIso8601String(),
             'window_to' => $this->windowTo->toIso8601String(),
         ]);
         Log::info('Discovery crawl finished', ['source_id' => $source->id] + $raw);
         return ['articles' => $articles, 'usage' => ['google_search_count' => 0], 'raw_response' => $raw];
+    }
+
+    private function seedStrategies(array &$state, string $domain, array $strategies): void
+    {
+        foreach ($strategies as $strategy) {
+            $entryDomain = in_array($strategy['type'], ['rss', 'atom'], true)
+                ? SourceUrlScope::feedDomain($domain, $strategy['url']) : $domain;
+            if (!$entryDomain || !$this->allowedUrl($strategy['url'], $entryDomain)) continue;
+            $url = $this->normalizeUrl($strategy['url']);
+            if (!$url || !$this->allowedUrl($url, $entryDomain)) continue;
+            if ($entryDomain !== $domain) $state['external_feed_roots'][$url] = $entryDomain;
+            $state['strategy_roots'][$url][] = $strategy['id'];
+            if (!in_array($strategy['type'], ['rss','atom','sitemap','news_sitemap'],true)) {
+                $state['listings'][$url] = $strategy['configuration'] ?? [];
+                $state['listing_roots'][$url] = $url;
+            }
+            $this->enqueue($state,$url,$domain,0,-10,true);
+        }
+    }
+
+    private function processListing(
+        string $body, string $url, string $domain, array &$state,
+        array $config, string $requestedUrl
+    ): void {
+        $root = $state['listing_roots'][$requestedUrl] ?? $requestedUrl;
+        $ids = $state['strategy_roots'][$root] ?? [];
+        $diagnostics = &$state['listing_diagnostics'][$root];
+        $diagnostics ??= ['distinct_pages' => 0, 'repeated_pages' => 0,
+            'empty_pages' => 0, 'pagination_verified' => false];
+        $dom = new DOMDocument();
+        if (!app(HtmlDocumentService::class)->load($dom, $body)) {
+            $diagnostics['empty_pages']++;
+            if ($requestedUrl === $root) foreach ($ids as $id) $state['strategy_results'][$id] = false;
+            return;
+        }
+        $xpath = new DOMXPath($dom);
+        $links = $this->listingArticleLinks($xpath, $url, $domain, $config, $state['listings']);
+        if ($links === []) {
+            $diagnostics['empty_pages']++;
+            if ($requestedUrl === $root) foreach ($ids as $id) $state['strategy_results'][$id] = false;
+            return;
+        }
+        $urls = array_keys($links);
+        sort($urls, SORT_STRING);
+        $fingerprint = hash('sha256', implode("\n", $urls));
+        if (isset($state['listing_fingerprints'][$root][$fingerprint])) {
+            $diagnostics['repeated_pages']++;
+            return;
+        }
+        $state['listing_fingerprints'][$root][$fingerprint] = true;
+        $diagnostics['distinct_pages']++;
+        if ($requestedUrl !== $root && $diagnostics['distinct_pages'] >= 2) {
+            $diagnostics['pagination_verified'] = true;
+        }
+        $pagination = $config['pagination'] ?? [];
+        // A distinct set of links is evidence of navigation, not proof of date coverage.
+        if ($urls !== []) {
+            foreach ($ids as $id) $state['strategy_results'][$id] = true;
+        }
+        foreach ($urls as $articleUrl) {
+            $this->enqueue($state, $articleUrl, $domain, 1, 1);
+        }
+        foreach (app(PaginationService::class)->next($xpath, $pagination, $url) as $href) {
+            $next = $this->absoluteUrl($url, $href);
+            $next = $next && $this->allowedUrl($next, $domain) ? $this->normalizeUrl($next) : null;
+            if (!$next || !$this->allowedUrl($next, $domain) || isset($state['listings'][$next])
+                || $next === $url || $next === $requestedUrl) continue;
+            if ($this->enqueue($state, $next, $domain, 0, 2)) {
+                $state['listings'][$next] = $config;
+                $state['listing_roots'][$next] = $root;
+            }
+        }
+    }
+
+    private function listingArticleLinks(
+        DOMXPath $xpath, string $url, string $domain, array $config, array $knownListings
+    ): array {
+        $selector = $config['article_link_selector'] ?? null;
+        $links = [];
+        foreach (app(ListingParserService::class)->links($xpath, $selector) as $href) {
+            $absolute = $this->absoluteUrl($url, $href);
+            if (!$absolute || !$this->allowedUrl($absolute, $domain)
+                || (!$selector && !$this->likelyArticle($absolute))) continue;
+            $normalized = $this->normalizeUrl($absolute);
+            if (!$normalized || !$this->allowedUrl($normalized, $domain)
+                || $this->isNonContentUrl($normalized) || isset($knownListings[$normalized])) continue;
+            $links[$normalized] = true;
+        }
+        return $links;
+    }
+
+    public function inspectListing(Source $source, string $body, string $url, array $config = []): array
+    {
+        $result = ['parsed' => false, 'article_candidates_count' => 0,
+            'sample_urls' => [], 'listing_fingerprint' => null,
+            'next_page_urls' => [], 'pagination_detected' => false, 'warnings' => []];
+        $this->initializeLanguage($source);
+        $domain = $source->domain;
+        if (!$this->allowedUrl($url, $domain) || trim($body) === '') {
+            $result['warnings'][] = 'invalid_listing_input';
+            return $result;
+        }
+        $dom = new DOMDocument();
+        if (!app(HtmlDocumentService::class)->load($dom, $body)) {
+            $result['warnings'][] = 'html_parse_failed';
+            return $result;
+        }
+        $result['parsed'] = true;
+        $xpath = new DOMXPath($dom);
+        $normalized = $this->normalizeUrl($url);
+        $known = [$url => true];
+        if ($normalized !== null) $known[$normalized] = true;
+        $urls = array_keys($this->listingArticleLinks($xpath, $url, $domain, $config, $known));
+        sort($urls, SORT_STRING);
+        $result['article_candidates_count'] = count($urls);
+        $result['sample_urls'] = array_slice($urls, 0, 5);
+        if ($urls !== []) $result['listing_fingerprint'] = hash('sha256', implode("\n", $urls));
+        else $result['warnings'][] = 'no_article_candidates';
+        $nextUrls = [];
+        foreach (app(PaginationService::class)->next($xpath, $config['pagination'] ?? [], $url) as $href) {
+            $next = $this->absoluteUrl($url, $href);
+            $next = $next && $this->allowedUrl($next, $domain) ? $this->normalizeUrl($next) : null;
+            if (!$next || !$this->allowedUrl($next, $domain) || isset($known[$next])) continue;
+            $nextUrls[$next] = true;
+        }
+        $result['next_page_urls'] = array_keys($nextUrls);
+        $result['pagination_detected'] = $nextUrls !== [];
+        return $result;
     }
 
     private function revisitInterval(string $url): int
@@ -405,62 +621,15 @@ class SourceDiscoveryService
             return;
         }
         $state['robots'][$host] = ['checked' => time(), 'rules' => $this->parseRobots($response['body'])];
+        if ($state['probe'] ?? false) {
+            return;
+        }
         foreach (preg_split('/\R/', $response['body']) as $line) {
             if (preg_match('~^\s*Sitemap:\s*(\S+)~i', $line, $m)) {
-                $this->enqueue($state, $m[1], $domain, 0, 0);
+                $state['robots'][$host]['sitemaps'][] = $m[1];
+                if (!($state['suppress_robots_sitemaps'] ?? false)) $this->enqueue($state, $m[1], $domain, 0, 0);
             }
         }
-    }
-
-    private function discoverWithGemini(Source $source, string $domain): array
-    {
-        $model = (string) config('services.gemini.models.discovery');
-        if ($model === '') {
-            throw new RuntimeException('Gemini discovery model is not configured.');
-        }
-
-        $prompt = 'Find genuine publicly indexed news articles from the website ' . $domain .
-            '. Return ONLY a JSON array of objects with keys url, title, published_at, summary. ' .
-            'Use exact, verifiable article URLs on this domain; do not invent URLs, titles or dates. ' .
-            'Only include articles published between ' . $this->windowFrom->toIso8601String() .
-            ' and ' . $this->windowTo->toIso8601String() . ', inclusive. ' .
-            'If no verifiable recent articles are available, return [].';
-
-        $response = $this->gemini->generateText(model: $model, prompt: $prompt);
-        $text = '';
-        foreach (array_reverse($response['steps'] ?? []) as $step) {
-            if (($step['type'] ?? null) !== 'model_output') {
-                continue;
-            }
-            foreach ($step['content'] ?? [] as $content) {
-                if (($content['type'] ?? null) === 'text' && is_string($content['text'] ?? null)) {
-                    $text = $content['text'];
-                    break 2;
-                }
-            }
-        }
-        $text = trim(preg_replace('/^```(?:json)?\s*|\s*```$/i', '', trim($text)));
-        $items = json_decode($text, true);
-        $articles = [];
-        if (is_array($items) && array_is_list($items)) {
-            foreach ($items as $item) {
-                if (!is_array($item)) {
-                    continue;
-                }
-                $this->addArticle(
-                    $articles,
-                    (string) ($item['url'] ?? ''),
-                    (string) ($item['title'] ?? ''),
-                    (string) ($item['published_at'] ?? ''),
-                    (string) ($item['summary'] ?? ''),
-                    $domain
-                );
-            }
-        }
-
-        $usage = $response['usage'] ?? [];
-        $usage['google_search_count'] ??= 0;
-        return ['articles' => array_values($articles), 'usage' => $usage];
     }
 
     private function fetch(string $url, string $domain, array &$state): array
@@ -469,13 +638,24 @@ class SourceDiscoveryService
         $seen = [];
         while ($redirects <= self::MAX_REDIRECTS) {
             if (!$this->allowedUrl($url, $domain) || isset($seen[$url])) {
-                return ['status' => 0];
+                return ['status' => 0, 'reason' => 'invalid_url_or_redirect_loop', 'url' => $url, 'redirects' => $redirects];
             }
             $seen[$url] = true;
             $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+            if ((parse_url($url, PHP_URL_PATH) ?: '/') !== '/robots.txt'
+                && !isset($state['robots'][$host])) {
+                $this->loadRobots($host, $domain, $state);
+            }
             if ((parse_url($url, PHP_URL_PATH) ?: '/') !== '/robots.txt' &&
                 !$this->robotsAllowed($url, $state['robots'][$host]['rules'] ?? [])) {
-                return ['status' => 403];
+                return ['status' => 403, 'reason' => 'robots_denied_or_unavailable', 'url' => $url, 'redirects' => $redirects];
+            }
+            if ($state['probe'] ?? false) {
+                if (isset($state['probe_last_request'])) {
+                    $remaining = self::MIN_REQUEST_INTERVAL_US - (int) ((microtime(true) - $state['probe_last_request']) * 1000000);
+                    if ($remaining > 0) usleep($remaining);
+                }
+                $state['probe_last_request'] = microtime(true);
             }
             try {
                 $response = Http::withoutRedirecting()->timeout(self::REQUEST_TIMEOUT)->connectTimeout(5)
@@ -486,8 +666,11 @@ class SourceDiscoveryService
                 if (in_array($status, [301, 302, 303, 307, 308], true)) {
                     $location = $response->header('Location');
                     $next = $location ? $this->absoluteUrl($url, $location) : null;
+                    if ($next !== null && !$this->languageAllowed($next)) {
+                        return ['status' => 0, 'reason' => 'language_mismatch', 'url' => $next, 'redirects' => $redirects + 1];
+                    }
                     if ($next === null || !$this->allowedUrl($next, $domain)) {
-                        return ['status' => $status];
+                        return ['status' => $status, 'reason' => 'redirect_not_allowed', 'url' => $url, 'redirects' => $redirects];
                     }
                     $url = $next;
                     $redirects++;
@@ -495,27 +678,36 @@ class SourceDiscoveryService
                 }
                 if ($status !== 200) {
                     Log::debug('Discovery HTTP rejected', ['url' => $url, 'status' => $status]);
-                    return ['status' => $status, 'retry_after' => 60];
+                    return ['status' => $status, 'retry_after' => 60,
+                        'reason' => 'http_' . $status, 'url' => $url,
+                        'type' => strtolower($response->header('Content-Type', '')),
+                        'redirects' => $redirects,
+                        'challenge' => strtolower((string) $response->header('cf-mitigated')) === 'challenge'];
                 }
                 $body = $response->body();
                 if (strlen($body) > self::MAX_BODY_BYTES) {
-                    return ['status' => 413];
+                    return ['status' => 413, 'reason' => 'body_limit_or_invalid_compression', 'url' => $url, 'redirects' => $redirects];
                 }
                 if (str_ends_with(strtolower((string) parse_url($url, PHP_URL_PATH)), '.gz')) {
                     $decoded = @gzdecode($body);
                     if ($decoded === false || strlen($decoded) > 10_000_000) {
-                        return ['status' => 413];
+                        return ['status' => 413, 'reason' => 'body_limit_or_invalid_compression', 'url' => $url, 'redirects' => $redirects];
                     }
                     $body = $decoded;
                 }
-                return ['body' => $body, 'type' => strtolower($response->header('Content-Type', '')),
+                $contentType = strtolower($response->header('Content-Type', ''));
+                if (!$this->isXml($contentType, $body) && (str_contains($contentType, 'html')
+                        || preg_match('~^\s*(?:<!doctype\s+html|<html\b)~i', $body))) {
+                    $body = app(HtmlDocumentService::class)->normalize($body, $contentType);
+                }
+                return ['body' => $body, 'type' => $contentType,
                     'url' => $url, 'status' => 200, 'redirects' => $redirects];
             } catch (Throwable $e) {
                 Log::warning('Discovery HTTP error', ['url' => $url, 'error' => $e->getMessage()]);
-                return ['status' => 0];
+                return ['status' => 0, 'reason' => 'request_exception', 'url' => $url, 'redirects' => $redirects];
             }
         }
-        return ['status' => 310];
+        return ['status' => 310, 'reason' => 'redirect_limit', 'url' => $url, 'redirects' => $redirects];
     }
 
     private function isXml(string $type, string $body): bool
@@ -619,22 +811,23 @@ class SourceDiscoveryService
         string $domain,
         array &$state,
         array &$articles,
-        int $depth
-    ): void {
+        int $depth,
+        bool $isSourceRoot,
+        array &$stats
+    ): bool {
         $dom = new DOMDocument();
         $previous = libxml_use_internal_errors(true);
 
         try {
-            if (!$dom->loadHTML($body, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING)) {
-                return;
+            if (!app(HtmlDocumentService::class)->load($dom, $body)) {
+                return false;
             }
 
             $xpath = new DOMXPath($dom);
             $canonical = trim((string) $xpath->evaluate('string(//link[@rel="canonical"]/@href)'));
             $articleUrl = $canonical !== '' ? $this->absoluteUrl($url, $canonical) : $url;
             $date = $this->meta($xpath, ['article:published_time', 'datePublished', 'pubdate']);
-            $ogType = strtolower($this->meta($xpath, ['og:type']));
-            $structuredArticle = false;
+            $structuredBody = null;
 
             // JSON-LD is common on news sites that do not expose article:published_time.
             foreach ($xpath->query('//script[@type="application/ld+json"]') as $script) {
@@ -651,7 +844,9 @@ class SourceDiscoveryService
                     $type = $item['@type'] ?? null;
                     $types = is_array($type) ? $type : [$type];
                     if (array_intersect($types, ['Article', 'NewsArticle', 'BlogPosting', 'ReportageNewsArticle', 'AnalysisNewsArticle']) !== []) {
-                        $structuredArticle = true;
+                        if (is_string($item['articleBody'] ?? null) && trim($item['articleBody']) !== '') {
+                            $structuredBody = trim($item['articleBody']);
+                        }
                         if ($date === '' && is_string($item['datePublished'] ?? null)) {
                             $date = $item['datePublished'];
                         }
@@ -671,106 +866,123 @@ class SourceDiscoveryService
                 }
             }
 
-            $isArticlePage = $date !== '' || $ogType === 'article' || $structuredArticle
-                || $this->likelyArticle($url);
-
-            // Only real article pages are stored. A category's first <time> is
-            // usually the date of a linked article, not the category publication date.
-            if ($isArticlePage && $articleUrl !== null && !$this->isNonContentUrl($articleUrl)) {
-                if ($date === '') {
-                    $date = trim((string) $xpath->evaluate('string((//time[@datetime])[1]/@datetime)'));
-                }
-                $title = $this->meta($xpath, ['og:title', 'twitter:title']);
-                $title = $title ?: trim((string) $xpath->evaluate('string(//h1[1])'));
-                $content = null;
-                $nodes = $xpath->query('//main//article | //article');
-                if ($nodes !== false && $nodes->length > 0) {
-                    $articleNode = $nodes->item(0);
-                    if ($articleNode !== null) {
-                        foreach ($xpath->query('.//script | .//style | .//nav | .//footer | .//aside', $articleNode) as $node) {
-                            $node->parentNode?->removeChild($node);
-                        }
-                        $content = trim(preg_replace('/\s+/u', ' ', $articleNode->textContent) ?? '');
-                    }
-                }
-                $this->addArticle(
-                    $articles,
-                    $articleUrl,
-                    $title,
-                    $date,
-                    $this->meta($xpath, ['og:description', 'description']),
-                    $domain,
-                    $content
-                );
-            }
-
-            // Article pages never generate further crawl tasks, regardless of age.
-            if ($isArticlePage || $this->isNonContentUrl($url)) {
-                return;
-            }
-
-            $isHome = trim((string) parse_url($url, PHP_URL_PATH), '/') === '';
-            $articleCandidates = [];
-            $sectionCandidates = [];
-            $feedCandidates = [];
-            foreach ($xpath->query('//link[@href] | //a[@href]') as $link) {
+            $candidates = [];
+            foreach ($xpath->query('//a[@href] | //link[@href and (@type="application/rss+xml" or @type="application/atom+xml")]') as $link) {
                 $absolute = $this->absoluteUrl($url, $link->getAttribute('href'));
-                if ($absolute === null || !$this->allowedUrl($absolute, $domain)
-                    || $this->isNonContentUrl($absolute) || $this->isExpiredDatedSitemap($absolute)) {
-                    continue;
-                }
-                $absolute = $this->normalizeUrl($absolute);
-                if ($absolute === null || $absolute === $this->normalizeUrl($url)) {
-                    continue;
-                }
-                $path = strtolower((string) parse_url($absolute, PHP_URL_PATH));
-                $type = strtolower($link->getAttribute('type'));
-                if (str_contains($type, 'rss') || str_contains($type, 'atom')
-                    || preg_match('~/(?:rss|feed)(?:\.xml)?/?$~i', $path)
-                    || str_contains($path, 'sitemap')) {
-                    $feedCandidates[$absolute] = 0;
-                    continue;
-                }
-                if ($this->likelyArticle($absolute)) {
-                    $articleCandidates[$absolute] = 1;
-                    continue;
-                }
-                // Only the home page can discover new sections. Section pages
-                // discover articles, not other sections or tag archives.
-                if ($isHome && $depth < self::MAX_HTML_SECTION_DEPTH
-                    && substr_count(trim($path, '/'), '/') === 0 && $path !== '/') {
-                    $sectionCandidates[$absolute] = 2;
-                }
+                $absolute = $absolute ? $this->normalizeUrl($absolute) : null;
+                if (!$absolute || !$this->allowedUrl($absolute, $domain)
+                    || $this->isNonContentUrl($absolute) || $this->isExpiredDatedSitemap($absolute)
+                    || $absolute === $this->normalizeUrl($url)) continue;
+                $candidates[$absolute] = $this->likelyArticle($absolute) ? 1 : 2;
             }
-
-            // A non-home page with <=10 article links is not treated as a
-            // navigation hub. This is a heuristic, not a guarantee of completeness.
-            if (!$isHome && count($articleCandidates) < self::MIN_SECTION_ARTICLE_LINKS) {
-                return;
+            $readable = $candidates !== [] || trim((string) $xpath->evaluate('string(//body)')) !== '';
+            if ($isSourceRoot && $candidates === [] && !$xpath->query('//main | //article | //h1 | //p')->length) return false;
+            if (!$readable) return false;
+            $mainLinks = [];
+            $mainQuery = app(HtmlDocumentService::class)->mainLinkQuery($xpath);
+            foreach ($xpath->query($mainQuery) ?: [] as $link) {
+                $absolute = $this->absoluteUrl($url, $link->getAttribute('href'));
+                $absolute = $absolute ? $this->normalizeUrl($absolute) : null;
+                if ($absolute !== null && isset($candidates[$absolute])) $mainLinks[$absolute] = true;
             }
-
-            $candidates = $feedCandidates + $articleCandidates + $sectionCandidates;
-            asort($candidates);
-            $added = 0;
+            // Navigation links are useful for discovery, not classification.
+            if ($isSourceRoot) {
+                $state['source_root_links'] = count($candidates);
+                $state['source_root_main_links'] = count($mainLinks);
+            }
             foreach ($candidates as $candidate => $priority) {
-                if ($added >= self::MAX_LINKS_PER_PAGE) {
-                    break;
-                }
-                if ($this->enqueue($state, $candidate, $domain, $depth + 1, $priority)) {
-                    $added++;
-                }
+                $this->enqueue($state, $candidate, $domain, $depth + 1, $priority);
             }
+            if ($isSourceRoot || count($mainLinks) > 10) {
+                $stats['listing_pages']++;
+                return true;
+            }
+            $stats['article_candidates']++;
+            if ($date === '') {
+                $date = trim((string) $xpath->evaluate('string((//*[@itemprop="datePublished"]/@datetime | //*[@itemprop="datePublished"]/@content)[1])'));
+            }
+            if ($date === '') {
+                $date = trim((string) $xpath->evaluate('string((//time[@datetime and not(ancestor::nav or ancestor::footer or ancestor::aside)])[1]/@datetime)'));
+            }
+            $dateResult = $this->findDocumentDate($body, $xpath, $date);
+            $date = $dateResult['date'];
+            $title = $this->meta($xpath, ['og:title', 'twitter:title']);
+            $title = $title ?: trim((string) $xpath->evaluate('string(//h1[1])'));
+            $content = $structuredBody ?? app(HtmlDocumentService::class)->articleBody($xpath);
+            $valid = true;
+            if ($articleUrl === null || !$this->allowedUrl($articleUrl, $domain) || $this->isNonContentUrl($articleUrl)) {
+                $stats['article_invalid_url']++;
+                $valid = false;
+            }
+            if (trim($title) === '') { $stats['article_missing_title']++; $valid = false; }
+            if ($content === null || trim($content) === '') { $stats['article_missing_content']++; $valid = false; }
+            if ($date === null) {
+                $stats[$dateResult['reason']]++;
+                $valid = false;
+            }
+            if ($valid) {
+                $this->addArticle($articles, $articleUrl, $title, $date,
+                    $this->meta($xpath, ['og:description', 'description']), $domain, $content);
+            }
+            return true;
         } finally {
             libxml_clear_errors();
             libxml_use_internal_errors($previous);
         }
     }
 
+    /** Search the entire document, retaining explicit publication dates as preferred candidates. */
+    private function findDocumentDate(string $body, DOMXPath $xpath, string $preferred): array
+    {
+        $timezone = $this->windowFrom->getTimezone();
+        $dates = [];
+        $matched = false;
+        $add = static function (string $value) use (&$dates, $timezone): ?CarbonImmutable {
+            try {
+                $parsed = CarbonImmutable::parse($value, $timezone);
+                $dates[$parsed->getTimestamp()] = $parsed;
+                return $parsed;
+            } catch (Throwable) {
+                return null;
+            }
+        };
+        $preferredDate = null;
+        if (trim($preferred) !== '') {
+            $matched = true;
+            $preferredDate = $add($preferred);
+        }
+        $text = html_entity_decode($body, ENT_QUOTES | ENT_HTML5, 'UTF-8')
+            . "\n" . $xpath->document->textContent;
+        $pattern = '~(?<![0-9])(?:(?<y>19[0-9]{2}|20[0-9]{2})[-./](?<m>[0-9]{1,2})[-./](?<d>[0-9]{1,2})|(?<dd>[0-9]{1,2})[-./](?<mm>[0-9]{1,2})[-./](?<yy>19[0-9]{2}|20[0-9]{2}))(?:[T\s]+(?<h>[0-9]{1,2}):(?<i>[0-9]{2})(?::(?<s>[0-9]{2})(?:\.[0-9]+)?)?(?<tz>Z|[+-][0-9]{2}:?[0-9]{2})?)?(?![0-9])~u';
+        preg_match_all($pattern, $text, $matches, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL);
+        foreach ($matches as $match) {
+            $matched = true;
+            $year = (int) ($match['y'] ?? $match['yy']);
+            $month = (int) ($match['m'] ?? $match['mm']);
+            $day = (int) ($match['d'] ?? $match['dd']);
+            $hour = (int) ($match['h'] ?? 0);
+            $minute = (int) ($match['i'] ?? 0);
+            $second = (int) ($match['s'] ?? 0);
+            if (!checkdate($month, $day, $year) || $hour > 23 || $minute > 59 || $second > 59) continue;
+            $add(sprintf('%04d-%02d-%02d %02d:%02d:%02d%s', $year, $month, $day, $hour, $minute, $second, $match['tz'] ?? ''));
+        }
+        if ($preferredDate !== null && $preferredDate->betweenIncluded($this->windowFrom, $this->windowTo)) {
+            return ['date' => $preferredDate->toIso8601String(), 'reason' => null];
+        }
+        ksort($dates, SORT_NUMERIC);
+        foreach ($dates as $candidate) {
+            if ($candidate->betweenIncluded($this->windowFrom, $this->windowTo)) {
+                return ['date' => $candidate->toIso8601String(), 'reason' => null];
+            }
+        }
+        return ['date' => null, 'reason' => $dates !== [] ? 'article_outside_window' : ($matched ? 'article_invalid_date' : 'article_missing_date')];
+    }
+
     private function isNonContentUrl(string $url): bool
     {
         $path = strtolower((string) parse_url($url, PHP_URL_PATH));
         return (bool) preg_match(
-            '~(?:^|/)(?:stiri-despre|tag|tags|topic|topics|author|authors|search|login|register|account|privacy|terms|contact|user|wp-admin)(?:/|$)~i',
+            '~(?:^|/)(?:stiri-despre|tag|tags|topic|topics|author|authors|search|login|register|account|privacy|terms|contact|user|wp-admin|about|about-us|o-nas|kontakt|impressum)(?:/|$)~i',
             $path
         );
     }
@@ -819,9 +1031,15 @@ class SourceDiscoveryService
 
     private function enqueue(array &$state, string $url, string $domain, int $depth = 0, int $priority = 2, bool $force = false): bool
     {
+        if (!$this->allowedUrl($url, $this->entryDomain($state, $url, $domain))) return false;
         $url = $this->normalizeUrl($url);
-        if ($url === null || $depth > self::MAX_DEPTH || !$this->allowedUrl($url, $domain) || $this->isExpiredDatedSitemap($url) || $this->isNonContentUrl($url)) {
+        if ($url === null || $depth > self::MAX_DEPTH || !$this->allowedUrl($url, $this->entryDomain($state, $url, $domain)) || $this->isExpiredDatedSitemap($url) || $this->isNonContentUrl($url)) {
             return false;
+        }
+        if (isset($state['terminal_urls'][$url])) return false;
+        if (isset($state['source_id']) && $url !== ($state['source_root'] ?? null)) {
+            $state['negative_checks'][$url] ??= Cache::store('file')->has($this->negativeKey($state, $url));
+            if ($state['negative_checks'][$url]) return false;
         }
         if (!$force && isset($state['visited'][$url]) && time() - (int) $state['visited'][$url] < $this->revisitInterval($url)) {
             return false;
@@ -851,6 +1069,11 @@ class SourceDiscoveryService
      * Restrict permanent deduplication to article-like URLs.
      * A .html extension alone is not enough: news sites use it for pagination.
      */
+    private function negativeKey(array $state, string $url): string
+    {
+        return 'discovery:http-missing:' . $state['source_id'] . ':' . hash('sha256', $url);
+    }
+
     private function isPermanentArticleUrl(string $url): bool
     {
         $path = strtolower((string) parse_url($url, PHP_URL_PATH));
@@ -993,6 +1216,27 @@ class SourceDiscoveryService
         return $origin . '/' . implode('/', $segments);
     }
 
+    private function entryDomain(array $state, string $url, string $domain): string
+    {
+        if (isset($state['external_feed_roots'][$url])) {
+            return SourceUrlScope::feedDomain($domain, $url) ?? $domain;
+        }
+        return $domain;
+    }
+
+    private function initializeLanguage(Source $source): void
+    {
+        $this->sourceLanguage = UrlLanguageService::normalize((string) $source->language?->code) ?? '';
+        $this->languageRejectedUrls = [];
+    }
+
+    private function languageAllowed(string $url): bool
+    {
+        if (UrlLanguageService::allows($url, $this->sourceLanguage)) return true;
+        $this->languageRejectedUrls[$url] = true;
+        return false;
+    }
+
     private function allowedUrl(string $url, string $domain): bool
     {
         if (filter_var($url, FILTER_VALIDATE_URL) === false) {
@@ -1007,6 +1251,7 @@ class SourceDiscoveryService
         if (!in_array($host, [$domain, 'www.' . $domain], true)) {
             return false;
         }
+        if (!$this->languageAllowed($url)) return false;
         return !preg_match('~\.(jpg|jpeg|png|gif|webp|svg|pdf|zip|mp4|mp3|css|js|woff2?)$~i',
             $parts['path'] ?? '');
     }
@@ -1068,4 +1313,3 @@ class SourceDiscoveryService
         return $allowed;
     }
 }
-

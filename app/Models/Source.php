@@ -71,6 +71,11 @@ class Source extends Model
         return $this->hasMany(DiscoveryRun::class);
     }
 
+    public function discoveryStrategies(): HasMany
+    {
+        return $this->hasMany(SourceDiscoveryStrategy::class);
+    }
+
     public function sourceArticles(): HasMany
     {
         return $this->hasMany(SourceArticle::class);

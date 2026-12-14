@@ -41,7 +41,7 @@ new #[Layout('layouts.app')] class extends Component
         $query = DiscoveryRun::query()
             ->with([
                 'source',
-                'category',
+
                 'generationProfile',
             ]);
 
@@ -62,7 +62,8 @@ new #[Layout('layouts.app')] class extends Component
                 });
 
                 if (ctype_digit($search)) {
-                    $q->orWhere('id', (int) $search);
+                    $q->orWhere('id', (int) $search)
+                        ->orWhere('generation_run_id', (int) $search);
                 }
             });
         }
@@ -73,7 +74,7 @@ new #[Layout('layouts.app')] class extends Component
             $selectedRun = DiscoveryRun::query()
                 ->with([
                     'source',
-                    'category',
+
                     'generationProfile',
                     'sourceArticles',
                 ])
@@ -103,14 +104,8 @@ new #[Layout('layouts.app')] class extends Component
                 'articles' => DiscoveryRun::sum(
                     'accepted_count'
                 ),
-
-                'searches' => DiscoveryRun::sum(
-                    'google_search_count'
-                ),
-
-                'tokens' => DiscoveryRun::sum(
-                    'total_tokens'
-                ),
+                'running' => DiscoveryRun::where('status', 'running')->count(),
+                'pending' => DiscoveryRun::where('status', 'pending')->count(),
             ],
         ];
     }
@@ -135,16 +130,9 @@ new #[Layout('layouts.app')] class extends Component
             </h1>
 
             <p class="mt-1 text-sm text-slate-500">
-                AI-powered article discovery and execution history
+                Automatic article discovery and execution history
             </p>
         </div>
-
-        <a
-            href="{{ route('admin.discovery.create') }}"
-            class="inline-flex items-center rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700"
-        >
-            + New Discovery Run
-        </a>
 
     </div>
 
@@ -156,8 +144,8 @@ new #[Layout('layouts.app')] class extends Component
             ['label' => 'Completed', 'value' => $stats['completed']],
             ['label' => 'Failed', 'value' => $stats['failed']],
             ['label' => 'Accepted Articles', 'value' => $stats['articles']],
-            ['label' => 'Google Search Calls', 'value' => $stats['searches']],
-            ['label' => 'Total Tokens', 'value' => $stats['tokens']],
+            ['label' => 'Running', 'value' => $stats['running']],
+            ['label' => 'Pending', 'value' => $stats['pending']],
         ] as $stat)
 
             <div
@@ -196,7 +184,7 @@ new #[Layout('layouts.app')] class extends Component
                 <input
                     type="text"
                     wire:model.live.debounce.400ms="search"
-                    placeholder="Search source or run ID"
+                    placeholder="Search source, run or generation ID"
                     class="rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 >
 
@@ -223,13 +211,12 @@ new #[Layout('layouts.app')] class extends Component
                 <tr class="text-left text-xs uppercase tracking-wide text-slate-500">
                     <th class="px-4 py-3">Run</th>
                     <th class="px-4 py-3">Source</th>
-                    <th class="px-4 py-3">Category</th>
-                    <th class="px-4 py-3">GEO</th>
+                    <th class="px-4 py-3">Generation</th>
                     <th class="px-4 py-3">Status</th>
                     <th class="px-4 py-3">Found</th>
                     <th class="px-4 py-3">Accepted</th>
-                    <th class="px-4 py-3">Searches</th>
-                    <th class="px-4 py-3">Tokens</th>
+                    <th class="px-4 py-3">Rejected</th>
+                    <th class="px-4 py-3">Finished</th>
                     <th class="px-4 py-3">Started</th>
                     <th class="px-4 py-3"></th>
                 </tr>
@@ -249,15 +236,11 @@ new #[Layout('layouts.app')] class extends Component
                         </td>
 
                         <td class="px-4 py-3">
-                            {{ $run->source?->name ?? '—' }}
+                            {{ $run->source?->name ?? 'РІР‚вЂќ' }}
                         </td>
 
                         <td class="px-4 py-3">
-                            {{ $run->category?->name ?? '—' }}
-                        </td>
-
-                        <td class="px-4 py-3">
-                            {{ $run->geo_type }} #{{ $run->geo_id }}
+                            {{ $run->generation_run_id ? '#' . $run->generation_run_id : 'РІР‚вЂќ' }}
                         </td>
 
                         <td class="px-4 py-3">
@@ -289,15 +272,15 @@ new #[Layout('layouts.app')] class extends Component
                         </td>
 
                         <td class="px-4 py-3">
-                            {{ $run->google_search_count ?? 0 }}
+                            {{ $run->rejected_count ?? 0 }}
                         </td>
 
                         <td class="px-4 py-3">
-                            {{ number_format($run->total_tokens ?? 0) }}
+                            {{ $run->finished_at?->format('Y-m-d H:i') ?? 'РІР‚вЂќ' }}
                         </td>
 
                         <td class="whitespace-nowrap px-4 py-3 text-slate-500">
-                            {{ $run->started_at?->format('Y-m-d H:i') ?? '—' }}
+                            {{ $run->started_at?->format('Y-m-d H:i') ?? 'РІР‚вЂќ' }}
                         </td>
 
                         <td class="px-4 py-3">
@@ -316,7 +299,7 @@ new #[Layout('layouts.app')] class extends Component
 
                     <tr>
                         <td
-                            colspan="11"
+                            colspan="10"
                             class="px-4 py-12 text-center text-slate-500"
                         >
                             No Discovery Runs found.
@@ -377,23 +360,23 @@ new #[Layout('layouts.app')] class extends Component
                 </div>
 
                 <div>
-                    <div class="text-slate-500">Google Searches</div>
+                    <div class="text-slate-500">Generation</div>
                     <div class="font-semibold">
-                        {{ $selectedRun->google_search_count ?? 0 }}
+                        {{ $selectedRun->generation_run_id ? '#' . $selectedRun->generation_run_id : 'РІР‚вЂќ' }}
                     </div>
                 </div>
 
                 <div>
-                    <div class="text-slate-500">Input Tokens</div>
+                    <div class="text-slate-500">Window From</div>
                     <div class="font-semibold">
-                        {{ number_format($selectedRun->input_tokens ?? 0) }}
+                        {{ $selectedRun->window_from?->format('Y-m-d H:i') ?? 'РІР‚вЂќ' }}
                     </div>
                 </div>
 
                 <div>
-                    <div class="text-slate-500">Output Tokens</div>
+                    <div class="text-slate-500">Window To</div>
                     <div class="font-semibold">
-                        {{ number_format($selectedRun->output_tokens ?? 0) }}
+                        {{ $selectedRun->window_to?->format('Y-m-d H:i') ?? 'РІР‚вЂќ' }}
                     </div>
                 </div>
 
@@ -419,13 +402,32 @@ new #[Layout('layouts.app')] class extends Component
                 </div>
 
                 <div>
-                    <div class="text-slate-500">Total Tokens</div>
+                    <div class="text-slate-500">Finished</div>
                     <div class="font-semibold">
-                        {{ number_format($selectedRun->total_tokens ?? 0) }}
+                        {{ $selectedRun->finished_at?->format('Y-m-d H:i') ?? 'РІР‚вЂќ' }}
                     </div>
                 </div>
 
             </div>
+
+            <section class="border-t border-slate-200 p-5 text-sm">
+                <h3 class="font-semibold">Adaptive discovery diagnostics</h3>
+                <p>Stage: {{ $selectedRun->adaptive_stage ?? 'вЂ”' }}</p>
+                @if (\Illuminate\Support\Facades\Schema::hasTable('discovery_source_analyses'))
+                    @php($analysis = $selectedRun->sourceAnalysis()->first())
+                    <p>Gemini analysis: {{ $analysis?->status ?? 'Not requested' }}</p>
+                    @if ($analysis?->error_message)<p class="text-red-700">{{ $analysis->error_message }}</p>@endif
+                @endif
+                @foreach (($selectedRun->crawl_diagnostics ?? []) as $stage => $diagnostics)
+                    <div class="mt-3 rounded border p-3">
+                        <h4 class="font-semibold">{{ $stage }}</h4>
+                        @foreach (['requests','articles','failed_requests','rss','sitemap','html','http_403','http_404','http_429','other_errors','blocked_robots'] as $metric)
+                            <span class="mr-4 inline-block">{{ $metric }}: {{ $diagnostics[$metric] ?? 0 }}</span>
+                        @endforeach
+                        <details><summary>Last cycle</summary><pre class="overflow-auto whitespace-pre-wrap">{{ json_encode($diagnostics['last_cycle'] ?? [], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) }}</pre></details>
+                    </div>
+                @endforeach
+            </section>
 
             <div class="border-t border-slate-200 p-5">
 

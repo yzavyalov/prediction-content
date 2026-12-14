@@ -2,10 +2,8 @@
 
 namespace App\Services\Generation;
 
-use App\Models\Country;
 use App\Models\GenerationProfile;
 use App\Models\GenerationRun;
-use App\Models\Source;
 use App\Services\Discovery\DiscoveryRunService;
 use App\Jobs\ExecuteDiscoveryRun;
 use Illuminate\Support\Collection;
@@ -17,36 +15,32 @@ class GenerationRunService
     public function __construct(
         private readonly GenerationSourceSelector $sourceSelector,
         private readonly DiscoveryRunService $discoveryRunService,
-        private readonly SourceArticleCleanupService $articleCleanupService,
     ) {
     }
 
     public function preview(GenerationProfile $profile): array
     {
-        $combinations = $this->buildCombinations($profile);
+        $sources = $this->sourceSelector->select($profile);
 
         return [
-            'sources_count' => $combinations
-                ->pluck('source.id')
-                ->unique()
-                ->count(),
-
-            'discovery_runs_count' => $combinations->count(),
-
-            'combinations' => $combinations,
+            'sources_count' => $sources->count(),
+            'discovery_runs_count' => $sources->count(),
+            'sources' => $sources,
+            'source_settings' => $this->buildSourceSettings($sources),
         ];
     }
 
     public function create(GenerationProfile $profile): GenerationRun
     {
-        $combinations = $this->buildCombinations($profile);
+        $sources = $this->sourceSelector->select($profile);
 
-        if ($combinations->isEmpty()) {
+        if ($sources->isEmpty()) {
             throw new InvalidArgumentException(
-                'No matching active sources, categories or GEO found.'
+                'No eligible active sources found.'
             );
         }
 
+        $sourceSettings = $this->buildSourceSettings($sources);
         $windowTo = now();
         $windowFrom = $windowTo->copy()->subMinutes(
             $profile->freshness_minutes
@@ -54,26 +48,23 @@ class GenerationRunService
 
         return DB::transaction(function () use (
             $profile,
-            $combinations,
+            $sources,
+            $sourceSettings,
             $windowFrom,
             $windowTo
         ) {
             $generationRun = GenerationRun::create([
                 'generation_profile_id' => $profile->id,
+                'source_settings' => $sourceSettings,
                 'status' => 'pending',
-                'sources_count' => $combinations
-                    ->pluck('source.id')
-                    ->unique()
-                    ->count(),
-                'discovery_runs_count' => $combinations->count(),
+                'sources_count' => $sources->count(),
+                'discovery_runs_count' => $sources->count(),
             ]);
 
-            foreach ($combinations as $combination) {
+            foreach ($sources as $source) {
                 $this->discoveryRunService->create(
                     profile: $profile,
-                    source: $combination['source'],
-                    category: $combination['category'],
-                    geo: $combination['geo'],
+                    source: $source,
                     from: $windowFrom,
                     to: $windowTo,
                     generationRunId: $generationRun->id,
@@ -125,246 +116,102 @@ class GenerationRunService
     public function syncProgress(GenerationRun $generationRun): GenerationRun
     {
         return DB::transaction(function () use ($generationRun) {
-            $run = GenerationRun::query()
-                ->lockForUpdate()
-                ->findOrFail($generationRun->id);
-
-            if (in_array($run->status, ['completed', 'failed'], true)) {
+            $run = GenerationRun::query()->lockForUpdate()->findOrFail($generationRun->id);
+            if (!in_array($run->status, ['pending', 'running', 'stopping', 'stopped'], true)) {
                 return $run;
             }
-
-            $stats = $run->discoveryRuns()
-                ->selectRaw("
-                    COUNT(*) as total_count,
-                    SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as completed_count,
-                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed_count,
-                    COALESCE(SUM(accepted_count), 0) as articles_count,
-                    COALESCE(SUM(google_search_count), 0) as search_count,
-                    COALESCE(SUM(input_tokens), 0) as discovery_input_tokens,
-                    COALESCE(SUM(output_tokens), 0) as discovery_output_tokens,
-                    COALESCE(SUM(total_tokens), 0) as discovery_total_tokens,
-                    SUM(CASE
-                        WHEN status = 'completed' AND events_status = 'completed'
-                        THEN 1 ELSE 0 END
-                    ) as completed_events_runs,
-                    SUM(CASE
-                        WHEN status = 'completed'
-                            AND events_status = 'completed'
-                            AND markets_dispatched_at IS NOT NULL
-                        THEN 1 ELSE 0 END
-                    ) as completed_market_dispatch_runs,
-                    SUM(CASE WHEN events_status = 'failed' THEN 1 ELSE 0 END) as failed_events_runs,
-                    COALESCE(SUM(events_count), 0) as events_count,
-                    COALESCE(SUM(events_input_tokens), 0) as events_input_tokens,
-                    COALESCE(SUM(events_output_tokens), 0) as events_output_tokens
-                ")
-                ->first();
-
-            // Use the pivot explicitly to avoid ONLY_FULL_GROUP_BY errors.
-            $marketStats = DB::table('market_generation_runs as mgr')
-                ->join(
-                    'generation_run_market_generation_run as link',
-                    'link.market_generation_run_id',
-                    '=',
-                    'mgr.id'
-                )
-                ->where('link.generation_run_id', $run->id)
-                ->selectRaw("
-                    COUNT(*) as total_count,
-                    SUM(CASE WHEN mgr.status = 'completed' THEN 1 ELSE 0 END) as completed_count,
-                    SUM(CASE WHEN mgr.status = 'failed' THEN 1 ELSE 0 END) as failed_count,
-                    COALESCE(SUM(mgr.markets_count), 0) as markets_count,
-                    COALESCE(SUM(
-                        CASE WHEN mgr.generation_run_id = ?
-                        THEN mgr.input_tokens ELSE 0 END
-                    ), 0) as input_tokens,
-                    COALESCE(SUM(
-                        CASE WHEN mgr.generation_run_id = ?
-                        THEN mgr.output_tokens ELSE 0 END
-                    ), 0) as output_tokens
-                ", [$run->id, $run->id])
-                ->first();
-
-            $total = (int) $stats->total_count;
-            $completed = (int) $stats->completed_count;
-            $failed = (int) $stats->failed_count;
-            $completedEvents = (int) $stats->completed_events_runs;
-            $failedEvents = (int) $stats->failed_events_runs;
-            $completedMarketDispatchRuns = (int) $stats->completed_market_dispatch_runs;
-
-            $marketTotal = (int) $marketStats->total_count;
-            $marketCompleted = (int) $marketStats->completed_count;
-            $marketFailed = (int) $marketStats->failed_count;
-
-            $allDiscoveryFinished = $total > 0
-                && ($completed + $failed) === $total;
-
-            $allEventsFinished = $completed
-                === ($completedEvents + $failedEvents);
-
-            $allMarketDispatchFinished = $completedMarketDispatchRuns
-                === $completedEvents;
-
-            $allMarketsFinished = $allMarketDispatchFinished
-                && ($marketCompleted + $marketFailed) === $marketTotal;
-
-            $hasFailed = $failed > 0
-                || $failedEvents > 0
-                || $marketFailed > 0;
-
-            $finished = $allDiscoveryFinished
-                && $allEventsFinished
-                && $allMarketsFinished;
-
-            $marketInputTokens = (int) $marketStats->input_tokens;
-            $marketOutputTokens = (int) $marketStats->output_tokens;
-
-            $inputTokens = (int) $stats->discovery_input_tokens
-                + (int) $stats->events_input_tokens
-                + $marketInputTokens;
-
-            $outputTokens = (int) $stats->discovery_output_tokens
-                + (int) $stats->events_output_tokens
-                + $marketOutputTokens;
-
+            $discoveries = $run->discoveryRuns()->get();
+            $markets = $run->linkedMarketGenerationRuns()->get()->merge($run->marketGenerationRuns()->get())->unique('id');
+            $owned = $markets->filter(fn ($m) => (int) $m->generation_run_id === (int) $run->id);
+            $finished = $discoveries->isNotEmpty() && $discoveries->every(fn ($d) =>
+                    in_array($d->status, ['completed', 'failed'], true)
+                    && in_array($d->events_status, ['completed', 'failed'], true)
+                    && $d->markets_dispatched_at !== null)
+                && $markets->every(fn ($m) => in_array($m->status, ['completed', 'failed', 'cancelled'], true));
+            $failed = $discoveries->contains(fn ($d) => $d->status === 'failed' || $d->events_status === 'failed')
+                || $markets->contains(fn ($m) => in_array($m->status, ['failed', 'cancelled'], true));
+            $success = $discoveries->contains(fn ($d) => $d->status === 'completed' && ($d->events_status === 'completed' || $d->events_count > 0 || $d->events_existing_count > 0))
+                || $markets->contains(fn ($m) => $m->status === 'completed');
+            $batches = \App\Models\EventExtractionBatch::query()->whereIn('discovery_run_id', $discoveries->pluck('id'))->get();
+            $legacy = $discoveries->whereNotIn('id', $batches->pluck('discovery_run_id')->unique());
+            $analyses = \Illuminate\Support\Facades\Schema::hasTable('discovery_source_analyses')
+                ? \App\Models\DiscoverySourceAnalysis::query()->whereIn('discovery_run_id', $discoveries->pluck('id'))->get()
+                : collect();
+            $usage = \App\Models\GeminiBackgroundRequest::query()->where(function ($q) use ($batches, $owned, $analyses) {
+                $q->where(function ($q) use ($batches) {
+                    $q->whereIn('request_type', ['extraction', 'deduplication'])->whereIn('owner_id', $batches->pluck('id'));
+                })->orWhere(function ($q) use ($owned) {
+                    $q->where('request_type', 'generation')->whereIn('owner_id', $owned->pluck('id'));
+                })->orWhere(function ($q) use ($analyses) {
+                    $q->where('request_type', 'discovery')->whereIn('owner_id', $analyses->pluck('id'));
+                });
+            })->get();
+            $legacyMarkets = $owned->whereNotIn('id', $usage->where('request_type', 'generation')->pluck('owner_id'));
+            $analysisRunIds = $analyses->whereIn('id', $usage->where('request_type', 'discovery')->pluck('owner_id'))->pluck('discovery_run_id');
+            $legacyDiscovery = $discoveries->whereNotIn('id', $analysisRunIds);
+            $finished = $finished && !$analyses->contains(fn ($a) => in_array($a->status, ['pending', 'running'], true))
+                && !$usage->contains(fn ($r) => $r->request_type === 'discovery' && !$r->isTerminal());
+            $input = $legacyDiscovery->sum('input_tokens') + $legacy->sum('events_input_tokens') + $legacyMarkets->sum('input_tokens') + $usage->sum('input_tokens');
+            $output = $legacyDiscovery->sum('output_tokens') + $legacy->sum('events_output_tokens') + $legacyMarkets->sum('output_tokens') + $usage->sum('output_tokens');
+            $total = $input + $output + $legacyDiscovery->sum(fn ($d) => max(0, $d->total_tokens - $d->input_tokens - $d->output_tokens)) + $usage->sum(fn ($r) => max(0, $r->total_tokens - $r->input_tokens - $r->output_tokens));
             $attributes = [
-                'discovery_runs_count' => $total,
-                'completed_discovery_runs_count' => $completed,
-                'failed_discovery_runs_count' => $failed,
-                'articles_count' => (int) $stats->articles_count,
-                'events_count' => (int) $stats->events_count,
-                'markets_count' => (int) $marketStats->markets_count,
-                'google_search_count' => (int) $stats->search_count,
-                'input_tokens' => $inputTokens,
-                'output_tokens' => $outputTokens,
-                'total_tokens' => (int) $stats->discovery_total_tokens
-                    + (int) $stats->events_input_tokens
-                    + (int) $stats->events_output_tokens
-                    + $marketInputTokens
-                    + $marketOutputTokens,
+                'discovery_runs_count' => $discoveries->count(),
+                'completed_discovery_runs_count' => $discoveries->where('status', 'completed')->count(),
+                'failed_discovery_runs_count' => $discoveries->where('status', 'failed')->count(),
+                'articles_count' => $discoveries->sum('accepted_count'),
+                'events_count' => $legacy->sum('events_count') + $batches->sum('deduplication_new_count'),
+                'markets_count' => $run->markets()->count(),
+                'google_search_count' => $discoveries->sum('google_search_count'),
+                'input_tokens' => $input,
+                'output_tokens' => $output,
+                'total_tokens' => $total,
             ];
-
-            if ($run->status !== 'pending') {
-                if ($finished && !$hasFailed) {
-                    // Cleanup must succeed before marking generation completed.
-                    $this->articleCleanupService->cleanup($run);
-
-                    $attributes['status'] = 'completed';
-                    $attributes['finished_at'] = $run->finished_at ?? now();
-                } elseif ($hasFailed) {
-                    $attributes['status'] = 'failed';
-                    $attributes['finished_at'] = $run->finished_at ?? now();
-                } else {
-                    $attributes['status'] = 'running';
-                    $attributes['finished_at'] = null;
-                }
+            if ($run->status === 'running' && $finished) {
+                $attributes['status'] = !$failed ? 'completed' : ($success ? 'partially_completed' : 'failed');
+                $attributes['finished_at'] = now();
             }
-
             $run->update($attributes);
-
             return $run->refresh();
-        });
+        }, 3);
     }
 
-    private function buildCombinations(
-        GenerationProfile $profile
-    ): Collection {
-        $profile->load([
-            'categories',
-            'countries',
-            'countryGroups.countries',
-        ]);
+    private function buildSourceSettings(Collection $sources): array
+    {
+        $settings = $sources->map(function ($source): array {
+            $categories = $source->categories;
+            $groups = $source->countryGroups;
+            $countries = $source->countries
+                ->concat($groups->flatMap(fn ($group) => $group->countries))
+                ->unique('id')
+                ->values();
 
-        $sources = $this->sourceSelector->select($profile);
-
-        $combinations = collect();
-
-        foreach ($sources as $source) {
-            $categories = $source->categories
-                ->whereIn(
-                    'id',
-                    $profile->categories->pluck('id')
-                )
-                ->where('is_active', true);
-
-            foreach ($categories as $category) {
-                foreach ($this->matchingGeos($source, $profile) as $geo) {
-                    $combinations->push([
-                        'source' => $source,
-                        'category' => $category,
-                        'geo' => $geo,
-                    ]);
-                }
-            }
-        }
-
-        return $combinations->unique(function ($item) {
-            return implode(':', [
-                $item['source']->id,
-                $item['category']->id,
-                $item['geo'] instanceof Country
-                    ? 'country'
-                    : 'country_group',
-                $item['geo']->id,
-            ]);
+            return [
+                'source_id' => $source->id,
+                'language' => $source->language->code,
+                'category_ids' => $categories->pluck('id')->sort()->values()->all(),
+                'country_ids' => $countries->pluck('id')->sort()->values()->all(),
+                'country_group_ids' => $groups->pluck('id')->sort()->values()->all(),
+                'categories' => $categories->map(fn ($category) => [
+                    'id' => $category->id,
+                    'name' => $category->name,
+                ])->values()->all(),
+                'countries' => $countries->map(fn ($country) => [
+                    'id' => $country->id,
+                    'name' => $country->name,
+                ])->values()->all(),
+                'country_groups' => $groups->map(fn ($group) => [
+                    'id' => $group->id,
+                    'name' => $group->name,
+                    'country_ids' => $group->countries->pluck('id')->sort()->values()->all(),
+                ])->values()->all(),
+            ];
         })->values();
-    }
 
-    private function matchingGeos(
-        Source $source,
-        GenerationProfile $profile
-    ): Collection {
-        // Все страны, выбранные в профиле напрямую.
-        $profileCountryIds = $profile->countries
-            ->where('is_active', true)
-            ->pluck('id');
-
-        // Добавляем страны из групп профиля.
-        foreach ($profile->countryGroups as $group) {
-            if (!$group->is_active) {
-                continue;
-            }
-
-            $profileCountryIds = $profileCountryIds->merge(
-                $group->countries
-                    ->where('is_active', true)
-                    ->pluck('id')
-            );
-        }
-
-        $profileCountryIds = $profileCountryIds->unique();
-
-        // Все страны, привязанные к источнику напрямую.
-        $sourceCountryIds = $source->countries
-            ->where('is_active', true)
-            ->pluck('id');
-
-        // Добавляем страны из групп источника.
-        foreach ($source->countryGroups as $group) {
-            if (!$group->is_active) {
-                continue;
-            }
-
-            $sourceCountryIds = $sourceCountryIds->merge(
-                $group->countries
-                    ->where('is_active', true)
-                    ->pluck('id')
-            );
-        }
-
-        $sourceCountryIds = $sourceCountryIds->unique();
-
-        // Только страны, разрешённые и профилем, и источником.
-        $matchingCountryIds = $profileCountryIds
-            ->intersect($sourceCountryIds)
-            ->unique()
-            ->values();
-
-        // Каждый GEO теперь конкретная страна, не группа.
-        return Country::query()
-            ->whereIn('id', $matchingCountryIds->all())
-            ->where('is_active', true)
-            ->orderBy('name')
-            ->get();
+        return [
+            'sources' => $settings->all(),
+            'category_ids' => $settings->pluck('category_ids')->flatten()->unique()->sort()->values()->all(),
+            'country_ids' => $settings->pluck('country_ids')->flatten()->unique()->sort()->values()->all(),
+            'country_group_ids' => $settings->pluck('country_group_ids')->flatten()->unique()->sort()->values()->all(),
+        ];
     }
 }

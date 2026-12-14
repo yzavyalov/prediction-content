@@ -1,0 +1,14 @@
+[Unit]
+Description=Prediction Content queue worker (%i)
+After=network.target mariadb.service
+[Service]
+Type=simple
+User=userhost1
+WorkingDirectory=/home/userhost1/web/content.wrangle.win/public_html
+ExecStart=/usr/bin/php8.4 artisan queue:work database --queue=%i --sleep=3 --tries=1 --timeout=1800 --max-time=3600
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=1900
+[Install]
+WantedBy=multi-user.target

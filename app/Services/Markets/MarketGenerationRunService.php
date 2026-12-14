@@ -31,7 +31,10 @@ class MarketGenerationRunService
                 ->orderByDesc('id')
                 ->first();
 
-            if ($run === null) {
+            if ($run === null || ($generationRunId !== null
+                && in_array($run->status, ['failed', 'cancelled'], true)
+                && (int) $run->generation_run_id !== $generationRunId
+                && !$run->generationRuns()->whereKey($generationRunId)->exists())) {
                 $run = MarketGenerationRun::create([
                     'event_id' => $event->id,
                     'generation_run_id' => $generationRunId,

@@ -131,7 +131,7 @@ class MarketPayloadBuilder
             : [];
 
         return [
-            'source_market_id' => $market->id,
+            'source_market_id' => $this->buildSourceMarketId($market),
             'source_locale' => $market->source_locale,
             'finish_at' => $market->finish_at?->toIso8601String(),
 
@@ -181,5 +181,34 @@ class MarketPayloadBuilder
                 'data_base64' => base64_encode($imageBytes),
             ],
         ];
+    }
+
+    private function buildSourceMarketId(Market $market): int
+    {
+        $instanceId = filter_var(
+            config('services.wrangle.instance_id', 0),
+            FILTER_VALIDATE_INT
+        );
+
+        $marketId = (int) $market->id;
+        $multiplier = 1_000_000_000;
+
+        if (
+            $instanceId === false ||
+            $instanceId < 0 ||
+            $instanceId > 999
+        ) {
+            throw new \RuntimeException(
+                'Invalid Wrangle instance ID.'
+            );
+        }
+
+        if ($marketId < 1 || $marketId >= $multiplier) {
+            throw new \RuntimeException(
+                'Market ID is outside the allowed instance range.'
+            );
+        }
+
+        return $instanceId * $multiplier + $marketId;
     }
 }

@@ -3,7 +3,6 @@
 namespace App\Services\Markets;
 
 use App\Models\Event;
-use App\Services\AI\GeminiService;
 use Carbon\CarbonImmutable;
 use JsonException;
 use RuntimeException;
@@ -12,7 +11,6 @@ use Throwable;
 class MarketGenerationService
 {
     public function __construct(
-        private readonly GeminiService $gemini,
         private readonly MarketValidationService $validation,
     ) {
     }
@@ -233,100 +231,101 @@ PROMPT;
         return ['now' => $now, 'articles' => $articles, 'prompt' => $prompt];
     }
 
-    /** Keep the original synchronous contract for existing callers. */
-    public function generate(Event $event): array
-    {
-        $prepared = $this->prepare($event);
-        if ($prepared['prompt'] === null) {
-            return $this->emptyResult();
-        }
-
-        $model = (string) config('services.gemini.models.generation');
-        $response = $this->gemini->generateWithUrlContext(
-            model: $model,
-            prompt: $prepared['prompt'],
-        );
-        $usage = $response['usage'] ?? [];
-
-        if (!$this->allArticleUrlsRead($response, $prepared['articles'])) {
-            $searchPrompt = $this->buildSearchPrompt($prepared['prompt'], $response);
-            $response = $this->gemini->generateWithSearch(
-                model: $model,
-                prompt: $searchPrompt,
-            );
-            $usage = $this->combineUsage($usage, $response['usage'] ?? []);
-        }
-
-        return $this->processResponse($event, $response, $prepared['now'], $usage);
-    }
-
-    /**
-     * Submit the first stage. The caller must persist the returned interaction ID.
-     * No automatic retries should be made if submission outcome is uncertain.
-     */
-    public function startBackground(Event $event, ?CarbonImmutable $generatedAt = null): array
-    {
+    /** Build immutable input for the coordinator without calling Gemini. */
+    public function prepareBackgroundInput(
+        Event $event,
+        ?CarbonImmutable $generatedAt = null,
+    ): ?array {
         $prepared = $this->prepare($event, $generatedAt);
-        if ($prepared['prompt'] === null) {
-            return ['empty' => true, 'result' => $this->emptyResult(), 'generated_at' => $prepared['now']];
-        }
 
-        $interaction = $this->gemini->startBackground(
-            model: (string) config('services.gemini.models.generation'),
-            prompt: $prepared['prompt'],
-            urlContext: true,
-        );
+        if ($prepared['prompt'] === null) {
+            return null;
+        }
 
         return [
-            'empty' => false,
-            'interaction_id' => $interaction['id'],
-            'stage' => 'url_context',
-            'generated_at' => $prepared['now'],
-            'interaction' => $interaction,
+            'model' => (string) config('services.gemini.models.generation'),
+            'prompt' => $prepared['prompt'],
+            'google_search' => false,
+            'url_context' => true,
+            'context' => [
+                'event_id' => $event->id,
+                'generated_at' => $prepared['now']->utc()->toIso8601String(),
+                'articles' => $prepared['articles'],
+            ],
         ];
     }
 
-    /**
-     * Interpret a completed first-stage interaction without making a new API call.
-     * Returns a final result or a fallback prompt to submit separately.
-     */
-    public function handleFirstBackgroundResponse(
+    /** Interpret the first response using the original coordinator input. */
+    public function handlePreparedFirstResponse(
         Event $event,
         array $response,
-        CarbonImmutable $generatedAt,
+        array $input,
     ): array {
-        $prepared = $this->prepare($event, $generatedAt);
-        if ($prepared['prompt'] === null) {
-            return ['needs_search' => false, 'result' => $this->emptyResult()];
-        }
+        $generatedAt = $this->validatePreparedInput($event, $input);
 
-        if (!$this->allArticleUrlsRead($response, $prepared['articles'])) {
+        if (!$this->allArticleUrlsRead($response, $input['context']['articles'])) {
             return [
                 'needs_search' => true,
-                'search_prompt' => $this->buildSearchPrompt($prepared['prompt'], $response),
-                'first_usage' => $response['usage'] ?? [],
+                'search_input' => [
+                    'model' => $input['model'],
+                    'prompt' => $this->buildSearchPrompt($input['prompt'], $response),
+                    'google_search' => true,
+                    'url_context' => false,
+                    'context' => array_merge($input['context'], [
+                        'first_usage' => $response['usage'] ?? [],
+                    ]),
+                ],
             ];
         }
 
         return [
             'needs_search' => false,
             'result' => $this->processResponse(
-                $event,
-                $response,
-                $generatedAt,
-                $response['usage'] ?? []
+                $event, $response, $generatedAt, $response['usage'] ?? []
             ),
         ];
     }
 
-    /** Submit the Google Search fallback as another background interaction. */
-    public function startSearchBackground(string $searchPrompt): array
-    {
-        return $this->gemini->startBackground(
-            model: (string) config('services.gemini.models.generation'),
-            prompt: $searchPrompt,
-            googleSearch: true,
+    /** Interpret the fallback without rebuilding the prompt or calling Gemini. */
+    public function handlePreparedSearchResponse(
+        Event $event,
+        array $response,
+        array $input,
+    ): array {
+        $generatedAt = $this->validatePreparedInput($event, $input);
+        $firstUsage = $input['context']['first_usage'] ?? null;
+
+        if (!is_array($firstUsage)) {
+            throw new RuntimeException('Missing first-stage Gemini usage.');
+        }
+
+        return $this->handleSearchBackgroundResponse(
+            $event, $response, $generatedAt, $firstUsage
         );
+    }
+
+    private function validatePreparedInput(Event $event, array $input): CarbonImmutable
+    {
+        $context = $input['context'] ?? null;
+        if (
+            !is_array($context)
+            || ($context['event_id'] ?? null) !== $event->id
+            || !is_array($context['articles'] ?? null)
+            || $context['articles'] === []
+            || !is_string($input['prompt'] ?? null)
+            || trim($input['prompt']) === ''
+            || !is_string($input['model'] ?? null)
+            || trim($input['model']) === ''
+        ) {
+            throw new RuntimeException('Invalid market generation input checkpoint.');
+        }
+
+        $generatedAt = $this->parseTimestamp($context['generated_at'] ?? null);
+        if ($generatedAt === null) {
+            throw new RuntimeException('Invalid market generation reference timestamp.');
+        }
+
+        return $generatedAt;
     }
 
     /** Parse the completed fallback and account for both interactions. */
@@ -415,7 +414,9 @@ PROMPT;
             );
         }
 
-        $filtered = $this->filterMarketDeadlines($data['markets'], $now);
+        $currentTime = CarbonImmutable::now('UTC');
+        $deadlineReference = $currentTime->greaterThan($now) ? $currentTime : $now;
+        $filtered = $this->filterMarketDeadlines($data['markets'], $deadlineReference);
         $markets = $filtered['markets'];
 
         $rejectionReasons = $data['rejection_reasons'] ?? [];

@@ -166,9 +166,27 @@ new class extends Component
         );
     }
 
+    public function setStrategyEnabled(int $id, bool $enabled): void
+    {
+        $this->source->discoveryStrategies()->whereKey($id)->firstOrFail();
+        if ($enabled) {
+            $this->source->discoveryStrategies()->whereKey($id)->where('status', 'disabled')->update(['status' => 'pending']);
+        } else {
+            $this->source->discoveryStrategies()->whereKey($id)->update(['status' => 'disabled']);
+        }
+    }
+
+    public function requestSourceAnalysis(): void
+    {
+        $this->source->newQuery()->whereKey($this->source->id)->update(['discovery_analysis_requested_at' => now()]);
+        session()->flash('strategy_notice', 'Source analysis requested for the next eligible discovery run.');
+    }
+
     public function with(): array
     {
         return [
+            'strategiesReady' => \Illuminate\Support\Facades\Schema::hasTable('source_discovery_strategies'),
+            'strategies' => \Illuminate\Support\Facades\Schema::hasTable('source_discovery_strategies') ? $this->source->discoveryStrategies()->orderByDesc('priority')->get() : collect(),
             'languages' => Language::query()
                 ->where('is_active', true)
                 ->orderBy('name')
@@ -200,7 +218,7 @@ new class extends Component
             href="{{ route('admin.sources.index') }}"
             class="text-sm text-gray-500 hover:text-gray-900"
         >
-            в†ђ Back to Sources
+            РІвЂ С’ Back to Sources
         </a>
 
         <h1 class="mt-3 text-3xl font-bold">
@@ -419,4 +437,29 @@ new class extends Component
 
         </div>
     </div>
+
+    @if ($strategiesReady)
+        <section class="mt-8 rounded-xl bg-white p-6 shadow-sm">
+            <h2 class="text-lg font-semibold">Discovery strategies</h2>
+            @if (session('strategy_notice'))
+                <p class="mt-2 text-sm text-green-700">{{ session('strategy_notice') }}</p>
+            @endif
+            @if (\Illuminate\Support\Facades\Schema::hasColumn('sources', 'discovery_analysis_requested_at'))
+                <button type="button" wire:click="requestSourceAnalysis" wire:loading.attr="disabled" class="my-3 rounded border px-3 py-2 text-sm">Request analysis on next discovery</button>
+            @endif
+            @forelse ($strategies as $strategy)
+                <div wire:key="strategy-{{ $strategy->id }}" class="mt-3 rounded-lg border p-4 text-sm">
+                    <div class="font-semibold">{{ $strategy->type }} В· {{ $strategy->status }} В· {{ $strategy->origin }}</div>
+                    <div class="break-all">{{ $strategy->url }}</div>
+                    <div>Priority: {{ $strategy->priority }} | Successful checks: {{ $strategy->success_count }} | Failed checks: {{ $strategy->failure_count }}</div>
+                    <div>Last checked: {{ $strategy->last_checked_at ?? 'вЂ”' }} | Last success: {{ $strategy->last_success_at ?? 'вЂ”' }}</div>
+                    @if ($strategy->last_error)<p class="break-all text-red-700">{{ $strategy->last_error }}</p>@endif
+                    <details class="mt-2"><summary>Configuration</summary><pre class="overflow-auto whitespace-pre-wrap">{{ json_encode($strategy->configuration, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) }}</pre></details>
+                    <button type="button" wire:click="setStrategyEnabled({{ $strategy->id }}, {{ $strategy->status === 'disabled' ? 'true' : 'false' }})" wire:loading.attr="disabled" class="mt-2 rounded border px-3 py-1">{{ $strategy->status === 'disabled' ? 'Enable for validation' : 'Disable' }}</button>
+                </div>
+            @empty
+                <p class="mt-3 text-gray-500">No strategies yet.</p>
+            @endforelse
+        </section>
+    @endif
 </div>

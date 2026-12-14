@@ -32,6 +32,7 @@ class ExecuteDiscoveryRun implements ShouldQueue, ShouldBeUniqueUntilProcessing
         $this->discoveryMode = $discoveryMode;
         $this->extractEvents = $extractEvents;
         $this->generateMarkets = $generateMarkets;
+        $this->onQueue('discovery');
     }
 
     public function uniqueId(): string
@@ -54,7 +55,7 @@ class ExecuteDiscoveryRun implements ShouldQueue, ShouldBeUniqueUntilProcessing
         try {
             $run = DiscoveryRun::findOrFail($this->discoveryRunId);
 
-            if ($run->status !== 'pending') {
+            if ($run->status !== 'pending' || ($run->generation_run_id && !$run->generationRun()->whereIn('status', ['pending','running'])->exists())) {
                 return;
             }
 

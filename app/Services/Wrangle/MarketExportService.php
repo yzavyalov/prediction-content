@@ -107,7 +107,8 @@ class MarketExportService
                 is_numeric($responseData['bet_id']) &&
                 (int) $responseData['bet_id'] > 0 &&
                 isset($responseData['source_market_id']) &&
-                (int) $responseData['source_market_id'] === $market->id
+                (int) $responseData['source_market_id'] ===
+                (int) $payload['source_market_id']
             ) {
                 $export->update([
                     'status' => 'completed',
