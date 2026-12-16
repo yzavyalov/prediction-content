@@ -153,11 +153,38 @@ class DiscoveryRunService
             return false;
         }
 
-        DB::transaction(function () use ($run, $validated): void {
+        return DB::transaction(function () use ($run, $validated): bool {
+            DiscoveryRun::query()->whereKey($run->id)->lockForUpdate()->firstOrFail();
             $existingArticle = SourceArticle::query()
                 ->where('source_id', $run->source_id)
                 ->where('url_hash', $validated['url_hash'])
                 ->first();
+
+            // Only reject a new URL when all extracted article fields match.
+            // An identical summary alone is not proof of duplicate full content.
+            $content = $validated['content'] ?? null;
+            $summary = $validated['summary'] ?? null;
+            if ($existingArticle === null && $content !== null && $content !== $summary) {
+                $duplicates = SourceArticle::query()
+                    ->where('source_id', $run->source_id)
+                    ->where('published_at', $validated['published_at'])
+                    ->where('title', $validated['title'])
+                    ->whereIn('id', $run->sourceArticles()->select('source_articles.id')->getQuery())
+                    ->get(['id', 'title', 'summary', 'content']);
+                foreach ($duplicates as $duplicate) {
+                    if ($duplicate->title === $validated['title'] && $duplicate->summary === $summary
+                        && $duplicate->content === $content) {
+                        $run->increment('found_count');
+                        $run->increment('rejected_count');
+                        \Illuminate\Support\Facades\Log::info('Discovery identical article rejected', [
+                            'discovery_run_id' => $run->id,
+                            'existing_article_id' => $duplicate->id,
+                            'url' => $validated['url'],
+                        ]);
+                        return false;
+                    }
+                }
+            }
 
             $alreadyAttached = $existingArticle !== null
                 && $run->sourceArticles()
@@ -170,9 +197,8 @@ class DiscoveryRunService
                 $run->increment('found_count');
                 $run->increment('accepted_count');
             }
+            return true;
         });
-
-        return true;
     }
 
     /**

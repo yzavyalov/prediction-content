@@ -163,7 +163,7 @@ class SourceDiscoveryService
         $stats = ['rss' => 0, 'sitemap' => 0, 'html' => 0, 'redirects' => 0,
             'blocked_robots' => 0, 'http_403' => 0, 'http_404' => 0, 'http_429' => 0,
             'other_errors' => 0, 'enqueued' => 0, 'skipped_duplicate' => 0];
-        foreach (['article_candidates', 'article_saved', 'article_missing_date', 'article_invalid_date', 'article_missing_title', 'article_missing_content', 'article_outside_window', 'article_invalid_url', 'article_rejected', 'listing_pages'] as $counter) $stats[$counter] = 0;
+        foreach (['article_candidates', 'article_saved', 'article_missing_date', 'article_invalid_date', 'article_missing_title', 'article_missing_content', 'article_outside_window', 'article_explicit_outside_window', 'article_invalid_url', 'article_rejected', 'listing_pages'] as $counter) $stats[$counter] = 0;
         $seenThisRun = [];
         $emitted = [];
         $started = microtime(true);
@@ -204,6 +204,7 @@ class SourceDiscoveryService
             $host = strtolower((string) parse_url($url, PHP_URL_HOST));
             if (!$this->robotsAllowed($url, $state['robots'][$host]['rules'] ?? [])) {
                 $stats['blocked_robots']++;
+                $state['terminal_urls'][$url] = true;
                 foreach ($state['strategy_roots'][$url] ?? [] as $id) $state['strategy_results'][$id] = false;
                 $deferredInRow = 0;
                 continue;
@@ -237,6 +238,7 @@ class SourceDiscoveryService
                 && !isset($state['listings'][$url])
                 && $this->crawledUrls->isProcessed((int) $source->id, $url)
             ) {
+                $state['terminal_urls'][$url] = true;
                 $stats['skipped_duplicate']++;
                 unset($state['retry'][$url]);
                 continue;
@@ -847,9 +849,16 @@ class SourceDiscoveryService
                         if (is_string($item['articleBody'] ?? null) && trim($item['articleBody']) !== '') {
                             $structuredBody = trim($item['articleBody']);
                         }
-                        if ($date === '' && is_string($item['datePublished'] ?? null)) {
-                            $date = $item['datePublished'];
-                        }
+                    }
+                    // A publication date can belong to a Quiz or another page type.
+                    // Match its page identity before trusting non-article metadata.
+                    $entity = $item['mainEntityOfPage'] ?? $item['url'] ?? $item['@id'] ?? null;
+                    if (is_array($entity)) $entity = $entity['@id'] ?? $entity['url'] ?? null;
+                    $samePage = is_string($entity) && $this->normalizeUrl($entity) !== null
+                        && $this->normalizeUrl($entity) === $this->normalizeUrl($articleUrl ?? $url);
+                    if ($date === '' && is_string($item['datePublished'] ?? null)
+                        && ($samePage || ($entity === null && array_intersect($types, ['Article', 'NewsArticle', 'BlogPosting', 'ReportageNewsArticle', 'AnalysisNewsArticle']) !== []))) {
+                        $date = $item['datePublished'];
                     }
                     foreach (['@graph', 'mainEntity'] as $key) {
                         if (isset($item[$key]) && is_array($item[$key])) {
@@ -901,9 +910,6 @@ class SourceDiscoveryService
             if ($date === '') {
                 $date = trim((string) $xpath->evaluate('string((//*[@itemprop="datePublished"]/@datetime | //*[@itemprop="datePublished"]/@content)[1])'));
             }
-            if ($date === '') {
-                $date = trim((string) $xpath->evaluate('string((//time[@datetime and not(ancestor::nav or ancestor::footer or ancestor::aside)])[1]/@datetime)'));
-            }
             $dateResult = $this->findDocumentDate($body, $xpath, $date);
             $date = $dateResult['date'];
             $title = $this->meta($xpath, ['og:title', 'twitter:title']);
@@ -951,6 +957,12 @@ class SourceDiscoveryService
             $matched = true;
             $preferredDate = $add($preferred);
         }
+        if ($preferredDate !== null) {
+            return $preferredDate->betweenIncluded($this->windowFrom, $this->windowTo)
+                ? ['date' => $preferredDate->toIso8601String(), 'reason' => null]
+                : ['date' => null, 'reason' => 'article_explicit_outside_window'];
+        }
+
         $text = html_entity_decode($body, ENT_QUOTES | ENT_HTML5, 'UTF-8')
             . "\n" . $xpath->document->textContent;
         $pattern = '~(?<![0-9])(?:(?<y>19[0-9]{2}|20[0-9]{2})[-./](?<m>[0-9]{1,2})[-./](?<d>[0-9]{1,2})|(?<dd>[0-9]{1,2})[-./](?<mm>[0-9]{1,2})[-./](?<yy>19[0-9]{2}|20[0-9]{2}))(?:[T\s]+(?<h>[0-9]{1,2}):(?<i>[0-9]{2})(?::(?<s>[0-9]{2})(?:\.[0-9]+)?)?(?<tz>Z|[+-][0-9]{2}:?[0-9]{2})?)?(?![0-9])~u';

@@ -292,3 +292,26 @@ Artisan::command('pipeline:reset-dedup-queue {--apply} {--offline}', function ()
         return 0;
     });
 })->purpose('Offline reset of reconstructible deduplication jobs only');
+
+// Correct only independently verified publication dates; retain all relations.
+Artisan::command('discovery:correct-publication {id} {expected} {published} {--apply}', function () {
+    $id = (int) $this->argument('id');
+    $expected = \Carbon\CarbonImmutable::parse($this->argument('expected'), 'UTC')->utc();
+    $published = \Carbon\CarbonImmutable::parse($this->argument('published'), 'UTC')->utc();
+    return DB::transaction(function () use ($id, $expected, $published) {
+        $article = \App\Models\SourceArticle::query()->lockForUpdate()->findOrFail($id);
+        if (!$article->published_at || !$article->published_at->equalTo($expected)) {
+            $this->error('Stored date differs from expected date. Nothing changed.');
+            return 1;
+        }
+        $this->line(json_encode(['id' => $id, 'url' => $article->url, 'old' => $expected->toIso8601String(), 'new' => $published->toIso8601String()], JSON_THROW_ON_ERROR));
+        if (!$this->option('apply')) return 0;
+        if (\App\Models\DiscoveryRun::query()->whereIn('status', ['pending', 'running'])->exists()) {
+            $this->error('Finish or stop active discovery runs before applying.');
+            return 1;
+        }
+        $article->update(['published_at' => $published]);
+        Log::notice('Verified article publication corrected', ['id' => $id, 'old' => $expected->toIso8601String(), 'new' => $published->toIso8601String()]);
+        return 0;
+    });
+})->purpose('Dry-run or apply one verified publication date correction');

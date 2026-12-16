@@ -66,14 +66,14 @@ class HtmlDocumentService
             $best = '';
             foreach ($xpath->query($query) ?: [] as $container) {
                 $parts = [];
-                foreach ($xpath->query('.//p[not(ancestor::nav or ancestor::aside or ancestor::footer or ancestor::header or ancestor::form)]', $container) ?: [] as $p) {
+                foreach ($xpath->query('.//p[not(ancestor::nav or ancestor::aside or ancestor::footer or ancestor::header or ancestor::form or ancestor::script or ancestor::style or ancestor::*[@hidden or @aria-hidden="true" or @role="navigation" or @role="complementary" or @role="contentinfo" or @role="banner"])]', $container) ?: [] as $p) {
                     $text = trim(preg_replace('/\s+/u', ' ', $p->textContent) ?? '');
                     if ($text !== '') $parts[] = $text;
                 }
                 $text = implode("\n\n", array_unique($parts));
                 if (mb_strlen($text) > mb_strlen($best)) $best = $text;
             }
-            if (mb_strlen($best) >= 120) return $best;
+            if ($best !== '') return $best;
         }
         return null;
     }
